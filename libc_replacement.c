@@ -189,6 +189,10 @@ static _Atomic int command_status[IOS_MAX_THREADS];
 static pthread_mutex_t thread_completion_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t thread_completed = PTHREAD_COND_INITIALIZER;
 
+static void unlockThreadCompletion(void *mutex) {
+    pthread_mutex_unlock(mutex);
+}
+
 static void notify_thread_completion(void) {
     pthread_mutex_lock(&thread_completion_mutex);
     pthread_cond_broadcast(&thread_completed);
@@ -643,10 +647,15 @@ __attribute__ ((optnone)) void ios_waitpid(pid_t pid) {
     // ios_system detaches command threads, so pthread_join cannot wait for them.
     // Include the allocated-but-not-started (-1) state and recheck under the
     // notification mutex to avoid losing an exit between the check and wait.
+    // pthread_cond_wait is a cancellation point and reacquires the mutex before
+    // the cancellation cleanup handlers run: the handler releases it, so a
+    // cancelled caller does not leave every ending command blocked in
+    // notify_thread_completion.
     pthread_mutex_lock(&thread_completion_mutex);
+    pthread_cleanup_push(unlockThreadCompletion, &thread_completion_mutex);
     while (atomic_load(&thread_ids[pid]) != 0)
         pthread_cond_wait(&thread_completed, &thread_completion_mutex);
-    pthread_mutex_unlock(&thread_completion_mutex);
+    pthread_cleanup_pop(1);
     // fprintf(stderr, "Returning from ios_waitpid for %d \n", pid);
     return;
 }

@@ -196,3 +196,7 @@ SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$PWD/.build/thread-create-check/thread-creat
 ```
 
 Expected: exit 0 and `thread creation failure: status=126; streams, signal and next output: PASS`. Set both `MallocScribble` and `MallocPreScribble`.
+
+# Cancelling a waiting caller
+
+`waitpid-cancel.m` starts a 1.5 s command behind `ios_fork`, calls `ios_waitpid` from a second thread, cancels that thread 0.6 s later while it waits, and joins it. The thread must be cancelled within half a second, long before the command ends, and a later `ios_waitpid` from the main thread must still return. Build it like `waitpid-idle.m`. Expected: exit 0 and `waitpid-cancel: cancelled=1 joined after 0.00s PASS`. Without the cleanup handler in `ios_waitpid`: exit 124 and `FAIL, no end after 20 s`, because the cancelled caller exits with `thread_completion_mutex` locked. A wait that defers the cancel until the command ends: exit 1 and `FAIL`.
