@@ -225,3 +225,17 @@ done
 ```
 
 The directory fixtures also check that a session switch waits for a child's directory lease and an unchanged inherited directory does not undo a parent's later change. The helper fixtures check that threads created through ios_command_thread_create inherit the command context, can launch children, and finish cancellation cleanup before a returning parent releases its streams. Each executable has an alarm and exits zero on success. These fixtures qualify the native command boundary on Simulator; they do not qualify physical-device behavior or threads created directly through pthread_create.
+
+# Auxiliary command thread lifetime
+
+`legacy-thread-lifetime.m` launches 32 legacy child commands from each of a joined and a detached root command. Every PID wait must preserve the child's exit status of 7. Run it under ThreadSanitizer to check that completed auxiliary command threads are reclaimed: the old runtime reports leaked threads after the command checks pass.
+
+Build the framework with `-fsanitize=thread` in both `OTHER_CFLAGS` and `OTHER_LDFLAGS`, then compile the fixture against that framework:
+
+```sh
+xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -fsanitize=thread -fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter -I ios_system -F .build/native-spawn/Frameworks -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic tests/legacy-thread-lifetime.m -o .build/native-spawn/legacy-thread-lifetime
+cp "$(xcrun --sdk iphonesimulator clang -print-resource-dir)/lib/darwin/libclang_rt.tsan_iossim_dynamic.dylib" .build/native-spawn/Frameworks/
+SIMCTL_CHILD_TSAN_OPTIONS=halt_on_error=1 xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/native-spawn/legacy-thread-lifetime"
+```
+
+Expected: two `LEGACY_THREAD_LIFETIME` pass lines and process exit 0, with no sanitizer findings.

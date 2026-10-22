@@ -4068,8 +4068,6 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
                 // Wait for this process to finish:
 					if (joinMainThread && (_tid != NULL)) {
 						pthread_join(_tid, NULL);
-						// If there are auxiliary process, also wait for them:
-						if (currentSession->lastThreadId > 0) pthread_join(currentSession->lastThreadId, NULL);
 						currentSession->lastThreadId = 0;
 						currentSession->current_command_root_thread = 0;
 					}
@@ -4082,8 +4080,6 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
                     // Wait for this process to finish:
                     if (joinMainThread) {
                         pthread_join(_tid, NULL);
-                        // If there are auxiliary process, also wait for them:
-                        if (currentSession->lastThreadId > 0) pthread_join(currentSession->lastThreadId, NULL);
                         currentSession->lastThreadId = 0;
                         currentSession->current_command_root_thread = 0;
                     } else {
@@ -4101,9 +4097,9 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
             if (error == 0) {
                 // The last command on the command line (with multiple pipes) will be created first
                 // fprintf(stderr, "Started thread = %x\n", _tid_local);
-                if (nativeDescendant) pthread_detach(_tid_local);
-                else if (currentSession->lastThreadId == 0) currentSession->lastThreadId = _tid_local; // will be joined later
-                else pthread_detach(_tid_local); // a thread must be either joined or detached.
+                // PID waits observe cleanup independently of pthread joinability.
+                if (!nativeDescendant && currentSession->lastThreadId == 0) currentSession->lastThreadId = _tid_local;
+                pthread_detach(_tid_local);
             }
         }
     } else {
