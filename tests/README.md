@@ -200,3 +200,28 @@ Expected: exit 0 and `thread creation failure: status=126; streams, signal and n
 # Cancelling a waiting caller
 
 `waitpid-cancel.m` starts a 1.5 s command behind `ios_fork`, calls `ios_waitpid` from a second thread, cancels that thread 0.6 s later while it waits, and joins it. The thread must be cancelled within half a second, long before the command ends, and a later `ios_waitpid` from the main thread must still return. Build it like `waitpid-idle.m`. Expected: exit 0 and `waitpid-cancel: cancelled=1 joined after 0.00s PASS`. Without the cleanup handler in `ios_waitpid`: exit 124 and `FAIL, no end after 20 s`, because the cancelled caller exits with `thread_completion_mutex` locked. A wait that defers the cancel until the command ends: exit 1 and `FAIL`.
+
+# Native child execution
+
+The `spawn-*` fixtures exercise the public native child API through registered commands and real command frameworks. They check exact argv bytes in joined and detached sessions, independent environments, stream ownership, nested directory restoration, retained child statuses, cancellation of a child blocked in `fread`, and cancellation of legacy descendants. The image fixture checks separate mutable globals, pool exhaustion and unloading across three sequential invocations. No ios_system implementation is substituted.
+
+After building `ios_system.framework` as above, prepare and run the fixtures on an explicitly selected booted Simulator:
+
+```sh
+mkdir -p .build/native-spawn/Frameworks
+cp -R .build/window-size/Release-iphonesimulator/ios_system.framework .build/native-spawn/Frameworks/
+cp Resources/commandDictionary.plist .build/native-spawn/
+for name in arguments environment streams directory inherited-directory inherited-directory-stability session-directory status-retention cancellation legacy-cancellation parent-exit legacy-pid session-thread fork-cancellation helper-context helper-cleanup images; do
+    xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -fobjc-arc -Wall -Wextra -Wno-unused-parameter -I . -I ios_system -F .build/native-spawn/Frameworks -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic "tests/spawn-$name.m" -o ".build/native-spawn/spawn-$name"
+done
+for name in ImageA ImageB; do
+    mkdir -p ".build/native-spawn/Frameworks/$name.framework"
+    xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -Wall -Wextra -Wno-unused-parameter -dynamiclib -I . -I ios_system -F .build/native-spawn/Frameworks -framework ios_system tests/spawn-image-command.c -install_name "@rpath/$name.framework/$name" -o ".build/native-spawn/Frameworks/$name.framework/$name"
+done
+plutil -insert image-job -json '["@rpath/ImageA.framework/ImageA","image_main","","no",["@rpath/ImageB.framework/ImageB"]]' .build/native-spawn/commandDictionary.plist
+for name in arguments environment streams directory inherited-directory inherited-directory-stability session-directory status-retention cancellation legacy-cancellation parent-exit legacy-pid session-thread fork-cancellation helper-context helper-cleanup images; do
+    xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/native-spawn/spawn-$name" || exit "$?"
+done
+```
+
+The directory fixtures also check that a session switch waits for a child's directory lease and an unchanged inherited directory does not undo a parent's later change. The helper fixtures check that threads created through ios_command_thread_create inherit the command context, can launch children, and finish cancellation cleanup before a returning parent releases its streams. Each executable has an alarm and exits zero on success. These fixtures qualify the native command boundary on Simulator; they do not qualify physical-device behavior or threads created directly through pthread_create.
