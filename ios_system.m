@@ -23,12 +23,27 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdarg.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <libgen.h> // for basename()
 #include <dlfcn.h>  // for dlopen()/dlsym()/dlclose()
 #include <glob.h>   // for wildcard expansion
 #include "ios_spawn.h"
+
+static void commandLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+static void commandLog(NSString *format, ...) {
+    // Foundation holds an internal lock across its cancellable stderr write.
+    int cancellation;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
+    va_list arguments;
+    va_start(arguments, format);
+    NSLogv(format, arguments);
+    va_end(arguments);
+    pthread_setcancelstate(cancellation, NULL);
+}
+#define NSLog commandLog
+
 // Sideloading: when you compile yourself, as opposed to uploading on the app store
 // If true, all commands are enabled + debug messages if dylib not found.
 // If false, you get a smaller set, but compliance with AppStore rules.
@@ -386,7 +401,8 @@ typedef struct _functionParameters {
     bool nativeStreams, nativeBorrowed;
     unsigned cancelStreams;
     int nativeDescriptors[3];
-    bool nativeLaunch, nativeTracked, nativeCancelled, nativeStopping;
+    bool nativeLaunch, nativeTracked;
+    atomic_bool nativeCancelled, nativeStopping;
     bool normalReturn;
     pthread_t nativeThread;
     int savedDirectory;
@@ -479,10 +495,9 @@ static void *runCommandHelper(void *context) {
 }
 
 int ios_command_cancelled(void) {
-    pthread_mutex_lock(&nativeDirectoryMutex);
-    int cancelled = currentCommand && (currentCommand->nativeCancelled || currentCommand->nativeStopping);
-    pthread_mutex_unlock(&nativeDirectoryMutex);
-    return cancelled;
+    // The command retains this context until all helpers have exited.
+    return currentCommand && (atomic_load_explicit(&currentCommand->nativeCancelled, memory_order_relaxed) ||
+                              atomic_load_explicit(&currentCommand->nativeStopping, memory_order_relaxed));
 }
 
 int ios_command_thread_create(pthread_t *thread, const pthread_attr_t *attributes,
