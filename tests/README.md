@@ -280,3 +280,19 @@ Run it again with `system` to cover legacy `ios_system` dispatch from the same s
 # Nested legacy commands sharing a native PID
 
 `spawn-nested-system.m` calls `ios_system` from a native command without an intervening `ios_fork`. Its nested command must finish flushing `LEAF` while the caller's separate native child remains blocked, and that child's later wait must still return status 23. Run the fixture again with `cancel`: normal parent return cancels the nested command, but the parent's status must remain 17. Compile with the native spawn fixture flags and run on an explicitly selected Simulator. Before the fix, the first mode reports `completed=0 FAIL` and the cancellation mode reports parent status 130; both fixed modes exit 0 and report parent status 17. The fixture retains the inherited command PID and environment, exercising only completion and status ownership.
+
+# Command stream ownership
+
+`command-streams.m` runs real command implementations through `ios_system` with caller-owned stdin, stdout and stderr registered through the public ownership API. Its stdin is a pipe containing `one two\nthree\n`. It asserts the command status, exact stdout and all three streams remaining usable for caller cleanup. It uses no command stubs. Build `text` and `files` with the same pinned source revision as the runtime, copy those frameworks plus `ios_system.framework` into the test executable's `Frameworks` directory, and copy `Resources/commandDictionary.plist` next to the executable. Compile using the command above with `tests/command-streams.m`; include both `-I .` and `-I ios_system`.
+
+Run each command in a fresh process on the owned Simulator. The expected argument must contain the final newline:
+
+```sh
+expected='      14
+'
+xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" 'wc -c' "$expected"
+```
+
+Also run `wc -l` expecting `       2\n`, `wc -w` expecting `       3\n`, `wc -m` expecting `      14\n`, and `wc` expecting `       2       3      14\n`. Run `grep three`, `egrep three` and `fgrep three` expecting `three\n`; `cksum` expects `112545809 14\n`, and `sum` expects `63079 1\n`. Those checksum literals were independently obtained from the macOS stock commands, not calculated by the implementation under test.
+
+For the `gzip` output-open error, create a disposable input whose basename has 253 ASCII characters. Its `.gz` output exceeds the filesystem's 255-byte basename limit. Pass `"gzip /absolute/path/to/input"`, an empty expected output argument, and expected status `1` as the optional third argument. The command must fail while retaining all three caller streams and leaving the input intact. Remove the disposable input afterwards. Before the fixes, `wc`, `grep`, `cksum`/`sum` and the `gzip` error case leave only two caller descriptors open; after the fixes all cases exit 0 and print `PASS`. The worker-level pipeline regression in `worker-pipeline.sh` independently checks completion and data transfer for gzip/wc workers.
