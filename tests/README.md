@@ -211,7 +211,7 @@ After building `ios_system.framework` as above, prepare and run the fixtures on 
 mkdir -p .build/native-spawn/Frameworks
 cp -R .build/window-size/Release-iphonesimulator/ios_system.framework .build/native-spawn/Frameworks/
 cp Resources/commandDictionary.plist .build/native-spawn/
-for name in arguments environment streams directory inherited-directory inherited-directory-stability session-directory session-reaping status-retention cancellation legacy-cancellation parent-exit legacy-pid session-thread fork-cancellation helper-context helper-cleanup images; do
+for name in arguments environment streams directory inherited-directory inherited-directory-stability session-directory session-reaping unload-streams status-retention cancellation legacy-cancellation parent-exit legacy-pid session-thread fork-cancellation helper-context helper-cleanup images; do
     xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -fobjc-arc -Wall -Wextra -Wno-unused-parameter -I . -I ios_system -F .build/native-spawn/Frameworks -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic "tests/spawn-$name.m" -o ".build/native-spawn/spawn-$name"
 done
 for name in ImageA ImageB; do
@@ -219,10 +219,15 @@ for name in ImageA ImageB; do
     xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -Wall -Wextra -Wno-unused-parameter -dynamiclib -I . -I ios_system -F .build/native-spawn/Frameworks -framework ios_system tests/spawn-image-command.c -install_name "@rpath/$name.framework/$name" -o ".build/native-spawn/Frameworks/$name.framework/$name"
 done
 plutil -insert image-job -json '["@rpath/ImageA.framework/ImageA","image_main","","no",["@rpath/ImageB.framework/ImageB"]]' .build/native-spawn/commandDictionary.plist
-for name in arguments environment streams directory inherited-directory inherited-directory-stability session-directory session-reaping status-retention cancellation legacy-cancellation parent-exit legacy-pid session-thread fork-cancellation helper-context helper-cleanup images; do
+mkdir -p .build/native-spawn/Frameworks/Unload.framework
+xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -Wall -Wextra -Wno-unused-parameter -dynamiclib -I . -I ios_system -F .build/native-spawn/Frameworks -framework ios_system tests/spawn-unload-command.c -install_name @rpath/Unload.framework/Unload -o .build/native-spawn/Frameworks/Unload.framework/Unload
+plutil -insert unload-job -json '["@rpath/Unload.framework/Unload","unload_main","","no",[]]' .build/native-spawn/commandDictionary.plist
+for name in arguments environment streams directory inherited-directory inherited-directory-stability session-directory session-reaping unload-streams status-retention cancellation legacy-cancellation parent-exit legacy-pid session-thread fork-cancellation helper-context helper-cleanup images; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/native-spawn/spawn-$name" || exit "$?"
 done
 ```
+
+`spawn-unload-streams.m` requires a real command framework to emit its atexit marker through child stderr during image unload, before EOF and PID completion.
 
 `spawn-session-reaping.m` checks that a returning legacy root in session A does not wait for or consume a live native child in session B. It observes completion through public PID waits while B remains held on a pipe.
 

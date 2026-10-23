@@ -961,11 +961,7 @@ static void cleanup_function(void* parameters) {
     for (int i = 0; i < 3; i++) p->nativeDescriptors[i] = -1;
     pthread_mutex_unlock(&nativeDirectoryMutex);
     cleanup_counter++;
-    if (closeNativeStreams) {
-        fclose(p->stdin);
-        fclose(p->stdout);
-        fclose(p->stderr);
-    } else if (!p->nativeBorrowed) {
+    if (!closeNativeStreams && !p->nativeBorrowed) {
     // Can we close stdin too?
     bool mustCloseStdin = fileno(p->stdin) != fileno(stdin);
     if (strncmp(commandName, "python", 6) == 0) mustCloseStdin = false;
@@ -1138,6 +1134,12 @@ static void cleanup_function(void* parameters) {
     pthread_mutex_unlock(&commandSignalMutex);
     if ((p->dlHandle != RTLD_SELF) && (p->dlHandle != RTLD_MAIN_ONLY)
         && (p->dlHandle != RTLD_DEFAULT) && (p->dlHandle != RTLD_NEXT)) dlclose(p->dlHandle);
+    // Image exit handlers still use the command's FILE objects.
+    if (closeNativeStreams) {
+        fclose(p->stdin);
+        fclose(p->stdout);
+        fclose(p->stderr);
+    }
     if (p->leasedImage) {
         pthread_mutex_lock(&commandSignalMutex);
         [leasedCommandImages removeObject:@(p->leasedImage)];
