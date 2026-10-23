@@ -589,7 +589,7 @@ static int enterNativeCommand(functionParameters *parameters, const char *direct
     parameters->nativeParent = currentCommand;
     parameters->savedDirectory = -1;
     pthread_mutex_lock(&nativeDirectoryMutex);
-    if (currentCommand && currentCommand->nativeCancelled) {
+    if (currentCommand && (currentCommand->nativeCancelled || currentCommand->nativeStopping)) {
         pthread_mutex_unlock(&nativeDirectoryMutex);
         return ECANCELED;
     }
