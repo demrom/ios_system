@@ -3,6 +3,7 @@
 #include "ios_spawn.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -46,6 +47,21 @@ int descriptor_spawn_parent(int argc, char **argv) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         signal(SIGALRM, timedOut); alarm(10);
+        if (argc == 2 && (!strcmp(argv[1], "startup") || !strcmp(argv[1], "startup-maximum"))) {
+            struct rlimit before, after;
+            if (getrlimit(RLIMIT_NOFILE, &before)) return 2;
+            rlim_t bound = before.rlim_max < OPEN_MAX ? before.rlim_max : OPEN_MAX;
+            if (!strcmp(argv[1], "startup-maximum")) {
+                before.rlim_cur = before.rlim_max;
+                if (setrlimit(RLIMIT_NOFILE, &before)) return 2;
+            }
+            initializeEnvironment();
+            if (getrlimit(RLIMIT_NOFILE, &after)) return 2;
+            rlim_t expected = before.rlim_cur < bound ? bound : before.rlim_cur;
+            bool passed = after.rlim_cur == expected && after.rlim_max == before.rlim_max;
+            dprintf(2, "%s before=%llu hard=%llu OPEN_MAX=%d after=%llu expected=%llu %s\n", argv[1], before.rlim_cur, before.rlim_max, OPEN_MAX, after.rlim_cur, expected, passed ? "PASS" : "FAIL");
+            return passed ? 0 : 1;
+        }
         initializeEnvironment(); ios_switchSession("descriptor-limits");
         FILE *input = tmpfile(), *output = tmpfile(), *error = tmpfile();
         if (!input || !output || !error) return 2;

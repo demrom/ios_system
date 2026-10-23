@@ -3,12 +3,16 @@
 `descriptor-limits.m` exercises real command dispatch, pipelines and the native spawn API with a changed process descriptor limit. Build it with the native spawn fixture flags below and keep the command dictionary beside the executable. Run each mode in a separate Simulator process:
 
 ```sh
+xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/native-spawn/descriptor-limits" startup
+xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/native-spawn/descriptor-limits" startup-maximum
 xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/native-spawn/descriptor-limits" maximum
 xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/native-spawn/descriptor-limits" pipeline
 xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/native-spawn/descriptor-limits" spawn
 ```
 
-`maximum` raises the soft limit to the hard limit, as make does, and checks command completion without changing that limit. `pipeline` lowers the limit to 64 and fills the descriptor table: a pipeline must return nonzero with the real EMFILE diagnostic. `spawn` checks EMFILE from a real byte channel and native child launch, including failure after one or two successful stream duplications. Each mode restores the limit and checks the next command's exact output. All modes exit zero on success; a stalled dispatch exits 124 after ten seconds. The baseline times out in `maximum` and fails `pipeline` with status zero and an empty diagnostic; `spawn` already passes.
+`startup` checks that initialization raises a lower default soft limit to min(hard limit, OPEN_MAX). `startup-maximum` checks that initialization preserves a caller's higher limit. On an iOS 27.0 Simulator, the default soft limit is 256, the hard limit is RLIM_INFINITY and OPEN_MAX is 10240. Before the startup adjustment, `startup` exits 1 with the limit still 256.
+
+`maximum` raises the soft limit to the hard limit, as make does, and checks command completion without changing that limit. `pipeline` lowers the limit to 64 and fills the descriptor table: a pipeline must return nonzero with the real EMFILE diagnostic. `spawn` checks EMFILE from a real byte channel and native child launch, including failure after one or two successful stream duplications. These three modes restore the limit and check the next command's exact output. All modes exit zero on success; a stalled dispatch exits 124 after ten seconds. The baseline times out in `maximum` and fails `pipeline` with status zero and an empty diagnostic; `spawn` already passes.
 
 # Session window size
 

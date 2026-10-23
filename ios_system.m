@@ -27,6 +27,8 @@
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
+#include <limits.h>
 #include <libgen.h> // for basename()
 #include <dlfcn.h>  // for dlopen()/dlsym()/dlclose()
 #include <glob.h>   // for wildcard expansion
@@ -1857,6 +1859,15 @@ static NSString* fullCommandPath = @"";
 static NSArray *directoriesInPath;
 
 void initializeEnvironment(void) {
+    struct rlimit limitFilesOpen;
+    if (getrlimit(RLIMIT_NOFILE, &limitFilesOpen) == 0) {
+        rlim_t bound = limitFilesOpen.rlim_max < OPEN_MAX ? limitFilesOpen.rlim_max : OPEN_MAX;
+        if (limitFilesOpen.rlim_cur < bound) {
+            limitFilesOpen.rlim_cur = bound;
+            if (setrlimit(RLIMIT_NOFILE, &limitFilesOpen) != 0)
+                NSLog(@"Cannot raise file descriptor limit: %s", strerror(errno));
+        }
+    }
     // setup a few useful environment variables
     // Initialize paths for application files, including history.txt and keys
     NSString *docsPath;
