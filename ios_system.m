@@ -652,7 +652,8 @@ static void waitNativeChildren(functionParameters *parameters) {
     }
     pthread_mutex_unlock(&nativeDirectoryMutex);
     extern void ios_reapNativeChildren(pid_t parent);
-    ios_reapNativeChildren(ios_currentPid());
+    if (parameters->commandStarted)
+        ios_reapNativeChildren(parameters->nativePid >= 0 ? parameters->nativePid : ios_dispatchedPid());
 }
 
 #undef fchdir
