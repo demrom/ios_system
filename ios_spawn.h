@@ -40,6 +40,10 @@ int ios_spawn_pipe(int descriptors[2]);
 // Cancel command channels and the command tree; wait still reaps the command.
 int ios_spawn_cancel(pid_t pid);
 
+// Return whether the running command was cancelled or is finishing. Helpers may
+// disable pthread cancellation and poll this at points where they hold no locks.
+int ios_command_cancelled(void);
+
 // Create a library helper thread with the current command's PID, environment,
 // session and borrowed streams. The command retains its context until helpers
 // exit and cancels them during command cleanup. Normal pthread join/attr rules apply.

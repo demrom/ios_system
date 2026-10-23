@@ -386,7 +386,7 @@ typedef struct _functionParameters {
     bool nativeStreams, nativeBorrowed;
     unsigned cancelStreams;
     int nativeDescriptors[3];
-    bool nativeLaunch, nativeTracked, nativeCancelled;
+    bool nativeLaunch, nativeTracked, nativeCancelled, nativeStopping;
     bool normalReturn;
     pthread_t nativeThread;
     int savedDirectory;
@@ -471,11 +471,18 @@ static void *runCommandHelper(void *context) {
     thread_context = command->context;
     ios_bindNativePid(helper->pid);
     pthread_mutex_lock(&nativeDirectoryMutex);
-    bool cancelled = command->nativeCancelled;
+    bool cancelled = command->nativeCancelled || command->nativeStopping;
     pthread_mutex_unlock(&nativeDirectoryMutex);
     if (!cancelled) result = helper->function(helper->argument);
     pthread_cleanup_pop(1);
     return result;
+}
+
+int ios_command_cancelled(void) {
+    pthread_mutex_lock(&nativeDirectoryMutex);
+    int cancelled = currentCommand && (currentCommand->nativeCancelled || currentCommand->nativeStopping);
+    pthread_mutex_unlock(&nativeDirectoryMutex);
+    return cancelled;
 }
 
 int ios_command_thread_create(pthread_t *thread, const pthread_attr_t *attributes,
@@ -491,7 +498,7 @@ int ios_command_thread_create(pthread_t *thread, const pthread_attr_t *attribute
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
     pthread_mutex_lock(&nativeDirectoryMutex);
     int error = ECANCELED;
-    if (!currentCommand->nativeCancelled) {
+    if (!currentCommand->nativeCancelled && !currentCommand->nativeStopping) {
         helper->next = currentCommand->helpers;
         currentCommand->helpers = helper;
         error = pthread_create(thread, attributes, runCommandHelper, helper);
@@ -634,6 +641,7 @@ static void shutdownNativeStreams(functionParameters *parameters) {
 
 static void waitNativeChildren(functionParameters *parameters) {
     pthread_mutex_lock(&nativeDirectoryMutex);
+    parameters->nativeStopping = true;
     // A returning parent cannot keep a writer or reader alive indefinitely.
     // Shut channels before waiting, while borrowed FILE objects remain valid.
     bool hasChildren = false;
@@ -4418,6 +4426,7 @@ static int dispatchShellCommand(const char* inputCmd) {
     params->nativeLaunch = false;
     params->nativeTracked = false;
     params->nativeCancelled = false;
+    params->nativeStopping = false;
     params->nativeThread = NULL;
     // If child_streams have been defined (in dup2 or popen), the new thread takes them.
     params->stdin = child_stdin;

@@ -166,3 +166,5 @@ To add a command:
 - pdftex, luatex and all TeX-based programs: <a href="https://www.gnu.org/licenses/gpl.html">GNU General Public License</a>.
 
 Using BSD versions has consequences on the flags and how they work. For example, there are two versions of `sed`, the BSD version and the GNU version. They have roughly the same behaviour, but differ on `-i` (in place): the GNU version overwrites the file if you don't provide an extension, the BSD version won't work unless you provide the extension to use on the backup file (and will backup the input file with that extension). 
+
+Library workers that share locks can disable POSIX cancellation and call `ios_command_cancelled()` at points where they hold no locks. It returns true for explicit cancellation and when their owning command is finishing. The command must wake any workers waiting for work and join them before releasing their arguments or library locks. Workers blocked on external I/O still need cancellable channels or an explicit wakeup.
