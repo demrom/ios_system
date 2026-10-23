@@ -94,6 +94,7 @@ typedef struct _sessionParameters {
     char previousDirectory[MAXPATHLEN];
     char localMiniRoot[MAXPATHLEN];
     pthread_t current_command_root_thread; // thread ID of first command
+    _Atomic int foregroundPid; // Dash publishes its actual job, never the shell waiter.
     _Atomic(pthread_t) lastThreadId; // thread ID of last command.
     _Atomic(pthread_t) mainThreadId; // thread ID of parent command, if any (e.g. vim, which starts "sh -c cd dir && flake8 file")
     FILE* stdin;
@@ -115,6 +116,7 @@ static void initSessionParameters(sessionParameters* sp) {
     // NSFileManager *fileManager = [[NSFileManager alloc] init];
     sp->isMainThread = TRUE;
     sp->current_command_root_thread = 0;
+    sp->foregroundPid = 0;
     sp->lastThreadId = 0;
     sp->mainThreadId = 0;
     NSString* currentDirectory = [NSFileManager.defaultManager currentDirectoryPath];
@@ -1031,6 +1033,11 @@ static void cleanup_function(void* parameters) {
     if (p->nativeCancelled && ownsCommandPid(p)) ios_storePidStatus(p->nativePid, 130);
     pthread_mutex_unlock(&nativeDirectoryMutex);
     waitNativeChildren(p);
+    // Descendant cleanup may publish its own status before the shell waiter resumes.
+    if (p->nativeCancelled && !p->nativeLaunch) {
+        p->session->global_errno = 130;
+        ios_storePidStatus(p->nativePid, 130);
+    }
     pthread_mutex_lock(&ownedStreamsMutex);
     p->ownedRunning = false;
     pthread_mutex_unlock(&ownedStreamsMutex);
@@ -3244,6 +3251,38 @@ void ios_activateChildStreams(FILE** old_stdin, FILE** old_stdout,  FILE ** old_
         thread_stderr = child_stderr;
         child_stderr = NULL;
     }
+}
+
+extern pthread_t ios_getThreadId(pid_t pid);
+
+// The main terminal has no PTY line discipline. Reuse Dash's job publication
+// and preserve raw ETX for editors; only a foreground Git job is consumed here.
+__attribute__((visibility("default"))) int ashell_pane_exchange_foreground_pid(int pid) {
+    int previous = currentSession ? atomic_exchange(&currentSession->foregroundPid, pid) : 0;
+    int (*host_exchange)(int) = dlsym(RTLD_MAIN_ONLY, "herdr_pane_exchange_foreground_pid");
+    if (host_exchange) host_exchange(pid);
+    return previous;
+}
+__attribute__((visibility("default"))) int ashell_interrupt_foreground(void) {
+    if (!currentSession) return ESRCH;
+    const char *name = ios_progname();
+    if (!name || strcmp(name, "git")) return ENOTSUP;
+    int pid = atomic_load(&currentSession->foregroundPid);
+    if (pid <= 0) return ENOTSUP;
+    int error = ios_spawn_cancel(pid);
+    if (error != ESRCH) return error;
+    // Stock Dash ios_execv roots are not nativeLaunch. Cancelling that command
+    // runs its ownership cleanup, which joins its native descendants/helpers.
+    pthread_t thread = ios_getThreadId(pid);
+    if (!thread || thread == (pthread_t)-1 || pthread_equal(thread, pthread_self())) return ESRCH;
+    pthread_mutex_lock(&commandSignalMutex);
+    functionParameters *root = runningSignalCommands;
+    while (root && (root->session != currentSession || root->ownedThread != thread)) root = root->nextSignalCommand;
+    if (!root) { pthread_mutex_unlock(&commandSignalMutex); return ESRCH; }
+    root->nativeCancelled = true;
+    int result = pthread_cancel(thread);
+    pthread_mutex_unlock(&commandSignalMutex);
+    return result;
 }
 
 int ios_kill(void)
