@@ -416,6 +416,8 @@ typedef struct _functionParameters {
     char** argv_ref;
     int (*function)(int ac, char** av);
     FILE *stdin, *stdout, *stderr;
+    int streamDescriptors[3], sessionDescriptors[3], standardDescriptors[3];
+    bool borrowedInput;
     void* context;
     void* dlHandle;
     bool isPipeIn;
@@ -1050,7 +1052,7 @@ static void cleanup_function(void* parameters) {
         currentSessionCommandName = currentSession->commandName[0];
     else
         currentSessionCommandName = currentSession->commandName[currentSession->numCommand - 1];
-    NSLog(@"cleanup_function: %s thread_id %x pid: %d stdin %d stdout %d stderr %d isPipeOut %d", commandName, current_thread, ios_currentPid(), fileno(p->stdin), fileno(p->stdout), fileno(p->stderr), p->isPipeOut);
+    NSLog(@"cleanup_function: %s thread_id %x pid: %d stdin %d stdout %d stderr %d isPipeOut %d", commandName, current_thread, ios_currentPid(), p->streamDescriptors[0], p->streamDescriptors[1], p->streamDescriptors[2], p->isPipeOut);
     NSLog(@"currentSession->commandName: %s root_thread: %x", currentSessionCommandName, currentSession->current_command_root_thread);
     NSLog(@"Num commands stored: %d", currentSession->numCommand);
     if (p->commandStarted && ((strcmp(commandName, "less") == 0) || (strcmp(commandName, "more") == 0))) {
@@ -1061,14 +1063,16 @@ static void cleanup_function(void* parameters) {
             // If less itself started another command, then currentSession->commandName is "".
             // Unless less / more was started as a pager, in which case don't kill root command (e.g. for man and ipython help).
             pthread_kill(currentSession->current_command_root_thread, SIGINT);
-            while (fgetc(thread_stdin) != EOF) { } // flush input, otherwise previous command gets blocked.
+            if (!p->borrowedInput)
+                while (fgetc(thread_stdin) != EOF) { } // flush input, otherwise previous command gets blocked.
         } else {
             // but for python or ipython help(), flush the content of stdin:
             if ((currentSession->numCommand > 1) &&
                 ((strncmp(currentSession->commandName[currentSession->numCommand - 2], "ipython", 7) == 0) ||
                  (strncmp(currentSession->commandName[currentSession->numCommand - 2], "isympy", 6) == 0) ||
                  (strncmp(currentSession->commandName[currentSession->numCommand - 2], "python", 6) == 0))) {
-                while (fgetc(thread_stdin) != EOF) { } // flush input to help() command
+                if (!p->borrowedInput)
+                    while (fgetc(thread_stdin) != EOF) { } // flush input to help() command
                 if (strncmp(currentSession->commandName[currentSession->numCommand - 2], "python", 6) == 0) {
                     toNonInteractive = true;
                 }
@@ -1077,15 +1081,15 @@ static void cleanup_function(void* parameters) {
         currentSession->activePager = FALSE;
     }
     if (p->commandStarted) {
-        fcntl(fileno(thread_stdin), F_SETNOSIGPIPE);
-        fcntl(fileno(thread_stdout), F_SETNOSIGPIPE);
-        fcntl(fileno(thread_stderr), F_SETNOSIGPIPE);
-        fflush(thread_stdin);
-        fflush(thread_stdout);
-        fflush(thread_stderr);
+        fcntl(p->streamDescriptors[0], F_SETNOSIGPIPE);
+        fcntl(p->streamDescriptors[1], F_SETNOSIGPIPE);
+        fcntl(p->streamDescriptors[2], F_SETNOSIGPIPE);
+        if (!p->borrowedInput) fflush(thread_stdin);
+        if (!p->borrowedInput || thread_stdout != p->stdin) fflush(thread_stdout);
+        if (!p->borrowedInput || thread_stderr != p->stdin) fflush(thread_stderr);
     }
     // release parameters:
-    NSLog(@"Terminating command: %s thread_id %x stdin %d stdout %d stderr %d isPipeOut %d", commandName, current_thread, fileno(p->stdin), fileno(p->stdout), fileno(p->stderr), p->isPipeOut);
+    NSLog(@"Terminating command: %s thread_id %x stdin %d stdout %d stderr %d isPipeOut %d", commandName, current_thread, p->streamDescriptors[0], p->streamDescriptors[1], p->streamDescriptors[2], p->isPipeOut);
     pthread_mutex_lock(&nativeDirectoryMutex);
     bool closeNativeStreams = p->nativeStreams;
     p->nativeStreams = false;
@@ -1094,35 +1098,35 @@ static void cleanup_function(void* parameters) {
     cleanup_counter++;
     if (!closeNativeStreams && !p->nativeBorrowed) {
     // Can we close stdin too?
-    bool mustCloseStdin = fileno(p->stdin) != fileno(stdin);
+    bool mustCloseStdin = !p->borrowedInput && p->streamDescriptors[0] != p->standardDescriptors[0];
     if (strncmp(commandName, "python", 6) == 0) mustCloseStdin = false;
     bool isSh = strcmp(p->argv[0], "sh") == 0;
-    bool mustCloseStderr = (fileno(p->stderr) != fileno(stderr)) && (fileno(p->stderr) != fileno(p->stdout))  && (fileno(p->stdout) != fileno(p->stdin));
+    bool mustCloseStderr = (p->streamDescriptors[2] != p->standardDescriptors[2]) && (p->streamDescriptors[2] != p->streamDescriptors[1]) && (p->streamDescriptors[1] != p->streamDescriptors[0]);
     if (!isSh) {
         mustCloseStderr &= p->isPipeErr;
         if (currentSession != nil) {
-            mustCloseStderr &= fileno(p->stderr) != fileno(currentSession->stderr);
-            mustCloseStderr &= fileno(p->stderr) != fileno(currentSession->stdout);
+            mustCloseStderr &= p->streamDescriptors[2] != p->sessionDescriptors[2];
+            mustCloseStderr &= p->streamDescriptors[2] != p->sessionDescriptors[1];
         }
     }
     // Some programs stop waiting as soon as stdout/stderr close (which makes sense)
     // This fclose does close the fileno, but I find it re-opened later.
     ios_waitForPidRegistration();
     if (mustCloseStderr && !callerOwnsStream(p->stderr)) {
-        NSLog(@"Closing stderr (mustCloseStderr): %d \n", fileno(p->stderr));
+        NSLog(@"Closing stderr (mustCloseStderr): %d \n", p->streamDescriptors[2]);
         int res = fclose(p->stderr);
     }
     // In some cases, we find that stdout is equal to stdin after executing the command. We should not close stdin!
-    bool mustCloseStdout = (fileno(p->stdout) != fileno(stdout)) && (fileno(p->stdout) != fileno(p->stdin));
+    bool mustCloseStdout = (p->streamDescriptors[1] != p->standardDescriptors[1]) && (p->streamDescriptors[1] != p->streamDescriptors[0]);
     if (!isSh) {
         mustCloseStdout &= p->isPipeOut;
         if (currentSession != nil) {
-            mustCloseStdout &= fileno(p->stdout) != fileno(currentSession->stdout);
+            mustCloseStdout &= p->streamDescriptors[1] != p->sessionDescriptors[1];
         }
     }
     if (mustCloseStdout && !callerOwnsStream(p->stdout)) {
-        int fd = fileno(p->stdout);
-        NSLog(@"Closing stdout (mustCloseStdout): %d \n", fileno(p->stdout));
+        int fd = p->streamDescriptors[1];
+        NSLog(@"Closing stdout (mustCloseStdout): %d \n", fd);
         int res = fclose(p->stdout);
         // Add close(fd) as well?
         NSLog(@"Result of closing stdout (mustCloseStdout): %d flag: %d\n", res, fcntl(fd, F_GETFD, 0));
@@ -1130,7 +1134,7 @@ static void cleanup_function(void* parameters) {
     if (!isSh) {
         mustCloseStdin &= p->isPipeIn;
         if (currentSession != nil) {
-            mustCloseStdin &= fileno(p->stdin) != fileno(currentSession->stdin);
+            mustCloseStdin &= p->streamDescriptors[0] != p->sessionDescriptors[0];
         }
         // commands started by Python: Python will close stdin (Lua and Perl? not broken, AFAIK)
         // The current command is still counted until after the root-thread wait.
@@ -1140,7 +1144,7 @@ static void cleanup_function(void* parameters) {
         }
     }
     if (mustCloseStdin && !callerOwnsStream(p->stdin)) {
-        NSLog(@"Closing stdin (mustCloseStdin): %d \n", fileno(p->stdin));
+        NSLog(@"Closing stdin (mustCloseStdin): %d \n", p->streamDescriptors[0]);
         int res = fclose(p->stdin);
     }
     }
@@ -1158,8 +1162,8 @@ static void cleanup_function(void* parameters) {
                 NSLog(@"Thread %x is waiting for root_thread of currentSession: %x \n", current_thread, currentSession->current_command_root_thread);
                 while ((currentSession->current_command_root_thread != 0) && (currentSession->current_command_root_thread != current_thread)) {
                     if (ownedCommandCancelled(p)) break;
-                    fflush(currentSession->stdout);
-                    fflush(currentSession->stderr);
+                    if (!p->borrowedInput || currentSession->stdout != p->stdin) fflush(currentSession->stdout);
+                    if (!p->borrowedInput || currentSession->stderr != p->stdin) fflush(currentSession->stderr);
                 }
                 NSLog(@"Thread %x is done waiting for root_thread of currentSession: %x \n", current_thread, currentSession->current_command_root_thread);
             } else {
@@ -3911,6 +3915,18 @@ NSString* beforeScriptCommandName(NSString* scriptName) {
 
 
 static int dispatchCommand(functionParameters *params, int argc, char **argv, int *launchError) {
+    // Snapshot descriptors before command code can leave a reader holding a FILE lock.
+    FILE *streams[] = {params->stdin, params->stdout, params->stderr};
+    FILE *sessionStreams[] = {currentSession->stdin, currentSession->stdout, currentSession->stderr};
+    FILE *standardStreams[] = {stdin, stdout, stderr};
+    for (int i = 0; i < 3; i++) {
+        params->streamDescriptors[i] = streams[i] ? fileno(streams[i]) : -1;
+        params->sessionDescriptors[i] = sessionStreams[i] ? fileno(sessionStreams[i]) : -1;
+        params->standardDescriptors[i] = standardStreams[i] ? fileno(standardStreams[i]) : -1;
+    }
+    params->borrowedInput = !params->nativeStreams &&
+        (params->nativeBorrowed || params->stdin == currentSession->stdin ||
+         params->stdin == stdin || callerOwnsStream(params->stdin));
     bool nativeLaunch = params->nativeLaunch;
     bool nativeDescendant = currentCommand && currentCommand->nativeTracked;
     struct rlimit limitFilesOpen;
@@ -4679,9 +4695,9 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
         // TODO: this should also raise an exception, for python scripts
     } // if (function)
     if (!nativeLaunch) {
-        if (!callerOwnsStream(thread_stdin)) fflush(thread_stdin);
-        fflush(thread_stdout);
-        fflush(thread_stderr);
+        // The caller retains its input stream, including any active reader.
+        if (thread_stdout != thread_stdin) fflush(thread_stdout);
+        if (thread_stderr != thread_stdin) fflush(thread_stderr);
     }
     return nativeLaunch ? 0 : currentSession->global_errno;
 }
@@ -5293,9 +5309,8 @@ static int dispatchShellCommand(const char* inputCmd) {
     }
     NSLog(@"returning from ios_system, global_errno= %d\n", currentSession->global_errno);
     free(originalCommand); // releases cmd, which was a strdup of inputCommand
-    if (!callerOwnsStream(thread_stdin)) fflush(thread_stdin);
-    fflush(thread_stdout);
-    fflush(thread_stderr);
+    if (thread_stdout != thread_stdin) fflush(thread_stdout);
+    if (thread_stderr != thread_stdin) fflush(thread_stderr);
     return currentSession->global_errno;
 }
 
