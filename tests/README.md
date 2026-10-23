@@ -270,3 +270,7 @@ The native Git integration's `unforked-environment.m` runs a real Git shell alia
 # Child launch during parent cleanup
 
 `spawn-stopping-parent.m` starts an owned helper that waits for `ios_command_cancelled()` after its parent returns normally, then calls `ios_spawn`. The launch must return `ECANCELED`, and waiting for the parent must still report exit status 17. Compile it with the native spawn fixture flags and run on an explicitly selected Simulator. The ten-second alarm bounds a stalled cleanup. Before the fix it reports `launch_error=0 FAIL`; after the fix it reports `launch_error=89 PASS` on Darwin and exits 0.
+
+# Directory diagnostics under backpressure
+
+`spawn-cd-backpressure.m` fills a real error pipe, then dispatches `cd` to a missing directory in one public session. The application's `storeDirectoryUsed` callback signals that the command has entered the directory operation. A second session must still launch and wait for a native command with exit status 23 before draining the blocked diagnostic. Compile with the native spawn fixture flags, keep the command dictionary beside the executable and run on an explicitly selected Simulator. The baseline reaches the ten-second watchdog (124); the fix prints `CD_BACKPRESSURE launch_error=0 status=5888 PASS` and exits 0.

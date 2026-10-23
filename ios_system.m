@@ -1776,8 +1776,6 @@ BOOL __allowed_cd_to_path(NSString *path) {
 }
 
 void __cd_to_dir(NSString *newDir, NSFileManager *fileManager) {
-    directoryChangeScope scope __attribute__((cleanup(endDirectoryChange))) = {0};
-    if (beginDirectoryChange(&scope)) return;
   BOOL isDir;
   // Check for permission and existence:
   if (![fileManager fileExistsAtPath:newDir isDirectory:&isDir]) {
@@ -1789,8 +1787,16 @@ void __cd_to_dir(NSString *newDir, NSFileManager *fileManager) {
     return;
   }
 
-  if (![fileManager isReadableFileAtPath:newDir] ||
-      ![fileManager changeCurrentDirectoryPath:newDir]) {
+  if (![fileManager isReadableFileAtPath:newDir]) {
+    fprintf(thread_stderr, "cd: %s: permission denied\n", [newDir UTF8String]);
+    return;
+  }
+
+  directoryChangeScope scope __attribute__((cleanup(endDirectoryChange))) = {0};
+  if (beginDirectoryChange(&scope)) return;
+  if (![fileManager changeCurrentDirectoryPath:newDir]) {
+    endDirectoryChange(&scope);
+    scope.active = false;
     fprintf(thread_stderr, "cd: %s: permission denied\n", [newDir UTF8String]);
     return;
   }
@@ -1806,7 +1812,6 @@ void __cd_to_dir(NSString *newDir, NSFileManager *fileManager) {
     return;
   }
   
-  fprintf(thread_stderr, "cd: %s: permission denied\n", [newDir UTF8String]);
   // If the user tried to go above the miniRoot, set it to miniRoot
   if ([miniRoot hasPrefix:resultDir]) {
     [fileManager changeCurrentDirectoryPath:miniRoot];
@@ -1816,6 +1821,9 @@ void __cd_to_dir(NSString *newDir, NSFileManager *fileManager) {
     // go back to where we were before:
     [fileManager changeCurrentDirectoryPath:[NSString stringWithCString:currentSession->currentDir encoding:NSUTF8StringEncoding]];
   }
+  endDirectoryChange(&scope);
+  scope.active = false;
+  fprintf(thread_stderr, "cd: %s: permission denied\n", [newDir UTF8String]);
 }
 
 // For some Unix commands that call fchdir (including vim):
@@ -1962,8 +1970,6 @@ int sw_vers(int argc, char** argv) {
 extern void newPreviousDirectory(void);
 
 int cd_main(int argc, char** argv) {
-    directoryChangeScope scope __attribute__((cleanup(endDirectoryChange))) = {0};
-    if (beginDirectoryChange(&scope)) return 1;
     if (currentSession == NULL) {
       return 1;
     }
@@ -1993,6 +1999,8 @@ int cd_main(int argc, char** argv) {
         }
         __cd_to_dir(newDir, NSFileManager.defaultManager);
     } else { // [cd] Help, I'm lost, bring me back home
+        directoryChangeScope scope __attribute__((cleanup(endDirectoryChange))) = {0};
+        if (beginDirectoryChange(&scope)) return 1;
         if (miniRoot != nil) {
             [NSFileManager.defaultManager changeCurrentDirectoryPath:miniRoot];
         } else {
