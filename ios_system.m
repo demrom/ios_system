@@ -380,6 +380,7 @@ typedef struct _functionParameters {
     commandHelper *helpers;
     char *leasedImage;
     pid_t nativePid;
+    pid_t ownerPid;
     bool nativeStreams, nativeBorrowed;
     unsigned cancelStreams;
     int nativeDescriptors[3];
@@ -479,7 +480,7 @@ int ios_command_thread_create(pthread_t *thread, const pthread_attr_t *attribute
     commandHelper *helper = calloc(1, sizeof(*helper));
     if (!helper) return ENOMEM;
     helper->command = currentCommand;
-    helper->pid = ios_currentPid();
+    helper->pid = currentCommand->ownerPid;
     helper->function = function;
     helper->argument = argument;
     int cancellation;
@@ -652,8 +653,8 @@ static void waitNativeChildren(functionParameters *parameters) {
     }
     pthread_mutex_unlock(&nativeDirectoryMutex);
     extern void ios_reapNativeChildren(pid_t parent);
-    if (parameters->commandStarted)
-        ios_reapNativeChildren(parameters->nativePid >= 0 ? parameters->nativePid : ios_dispatchedPid());
+    if (parameters->commandStarted && parameters->ownerPid > 0)
+        ios_reapNativeChildren(parameters->ownerPid);
 }
 
 #undef fchdir
@@ -1210,6 +1211,7 @@ static void* run_function(void* parameters) {
           (p->stdout == nil) ? -1 : fileno(p->stdout),
           (p->stderr == nil) ? -1 : fileno(p->stderr), p->argv[0]);
     ios_storeThreadId(pthread_self());
+    p->ownerPid = p->nativePid >= 0 ? p->nativePid : ios_dispatchedPid();
     if (p->storeRootThread && (p->session != NULL)) {
         NSLog(@"Storing thread_id: %x as root_thread\n", pthread_self());
         p->session->current_command_root_thread = pthread_self();

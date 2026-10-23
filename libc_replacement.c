@@ -400,11 +400,11 @@ static inline pid_t ios_nextAvailablePid(bool native) {
 inline void ios_storeThreadId(pthread_t thread) {
     pthread_mutex_lock(&pid_mtx);
     pid_t pid = ios_currentPid();
-    if (thread) dispatched_pid = pid;
     // To avoid issues when a command starts a command without forking,
     // we only store thread IDs for the first thread of the "process".
     // fprintf(stderr, "Unlocking pid %d, storing thread %x current value: %x\n", current_pid, thread,  thread_ids[pid]);
     if (thread_ids[pid] == -1) {
+        if (thread) dispatched_pid = pid;
         thread_ids[pid] = thread;
         if (!thread) notify_thread_completion();
     }
