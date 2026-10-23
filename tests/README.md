@@ -250,3 +250,9 @@ SIMCTL_CHILD_TSAN_OPTIONS=halt_on_error=1 xcrun simctl spawn "$SIMULATOR_UDID" "
 ```
 
 Expected: two `LEGACY_THREAD_LIFETIME` pass lines and process exit 0, with no sanitizer findings.
+
+# Parent completion regressions
+
+Build these fixtures like the native-spawn fixtures above, retaining the command dictionary beside each executable. `spawn-unforked-session.m` checks that an unforked command in one session finishes while another session owns a blocked child. `joined-pipeline.m` checks that a synchronous pipeline waits for its final stage and returns that stage's status. `spawn-background-parent.m` checks child launch after a legacy parent has returned; run with `SIMCTL_CHILD_MallocScribble=1` to expose stale parent pointers. `spawn-restore-status.m` checks that a child directory-restore error returns 126 without changing the caller session status. Each executable exits zero on success.
+
+`spawn-buffered-return.m` checks a normally returning parent with a live child and an owned output channel. Run it separately with `normal`, `full` and `contended`. Expected: the normal case preserves `BUFFERED\n` and status 17; a full socket finishes with status 126; a contended stdio lock finishes with status 17. Each process exits zero when the expected result is observed, with a ten-second alarm bounding a hang. Normal return attempts a nonblocking flush under `ftrylockfile` before forced child shutdown; explicit cancellation retains its existing cleanup path.
