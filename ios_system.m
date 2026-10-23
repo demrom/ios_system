@@ -667,7 +667,7 @@ static void leaveNativeCommand(functionParameters *parameters) {
     if (parameters->savedDirectory >= 0) {
         if (fchdir(parameters->savedDirectory) || !getcwd(parameters->session->currentDir, MAXPATHLEN)) {
             ios_storePidStatus(parameters->nativePid, 126);
-            parameters->session->global_errno = 126;
+            if (!parameters->nativeLaunch) parameters->session->global_errno = 126;
             NSLog(@"Cannot restore command directory: %s", strerror(errno));
         }
         close(parameters->savedDirectory);
