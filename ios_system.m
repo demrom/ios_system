@@ -1819,9 +1819,14 @@ static void* run_function(void* parameters) {
         pthread_mutex_unlock(&nativeDirectoryMutex);
         int retval = 130;
         bool host = hostWanted(p->argv[0]);
-        bool worker = workerRequired(p->argv[0]) || workerWanted(p->argv[0]);
+        const char *rootMarker = ios_getenv("ASHELL_WORKER_ROOT_PID");
+        char *rootEnd = NULL;
+        long rootPid = rootMarker ? strtol(rootMarker, &rootEnd, 10) : -1;
+        bool workerRoot = rootMarker && rootEnd != rootMarker && *rootEnd == '\0' &&
+            rootPid >= 0 && p->pid >= 0 && rootPid == p->pid;
+        bool worker = !workerRoot && (workerRequired(p->argv[0]) || workerWanted(p->argv[0]));
         if (!cancelled && !((host || worker) && runInWorker(p, &retval, NULL))) {
-            if (host || workerRequired(p->argv[0])) {
+            if (host || (worker && workerRequired(p->argv[0]))) {
                 fprintf(p->stderr, "%s execution required for %s: %s\n", host ? "host" : "worker", p->argv[0], strerror(errno));
                 retval = host ? 125 : 127;
             } else retval = p->function(p->argc, p->argv);
