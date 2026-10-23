@@ -44,6 +44,10 @@ int ios_spawn_cancel(pid_t pid);
 // disable pthread cancellation and poll this at points where they hold no locks.
 int ios_command_cancelled(void);
 
+// Borrow the running command's environment until its next environment mutation.
+// Unforked roots use the host environment rather than another session's PID.
+char **ios_command_environment(void);
+
 // Create a library helper thread with the current command's PID, environment,
 // session and borrowed streams. The command retains its context until helpers
 // exit and cancels them during command cleanup. Normal pthread join/attr rules apply.

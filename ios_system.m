@@ -494,6 +494,11 @@ static void *runCommandHelper(void *context) {
     return result;
 }
 
+char **ios_command_environment(void) {
+    pid_t owner = currentCommand ? currentCommand->ownerPid : 0;
+    return environmentVariables(owner >= 0 ? owner : 0);
+}
+
 int ios_command_cancelled(void) {
     // The command retains this context until all helpers have exited.
     return currentCommand && (atomic_load_explicit(&currentCommand->nativeCancelled, memory_order_relaxed) ||
