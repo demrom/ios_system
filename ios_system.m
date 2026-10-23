@@ -31,6 +31,7 @@
 #include <dlfcn.h>  // for dlopen()/dlsym()/dlclose()
 #include <glob.h>   // for wildcard expansion
 #include "ios_spawn.h"
+#include "git_watchdog434.inc"
 
 static void commandLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void commandLog(NSString *format, ...) {
@@ -983,6 +984,7 @@ static int createOwnedCommand(volatile pthread_t *thread, functionParameters *pa
         pthread_mutex_unlock(&nativeDirectoryMutex);
     }
     prepareOwnedCommand(parameters);
+    wd434_begin(parameters, parameters->argv[0], parameters->stdout, parameters->stderr);
     int error = pthread_create((pthread_t *)thread, NULL, run_function, parameters);
     if (error) failCommandLaunch(parameters, error);
     return error;
@@ -1302,6 +1304,7 @@ static void cleanup_function(void* parameters) {
     NSLog(@"returning from cleanup_function, session: %s\n", (char*)currentSession->context);
     leaveOwnedCommand(p);
     if (currentCommand == p) currentCommand = NULL;
+    wd434_end(parameters);
     free(parameters); // Allocated in ios_system
 }
 
