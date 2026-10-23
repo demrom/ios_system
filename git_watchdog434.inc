@@ -206,7 +206,6 @@ static void wd434_initialize(void) {
 static void wd434_begin(void *key, const char *name, FILE *output, FILE *error) {
     const char *base = strrchr(name, '/');
     base = base ? base + 1 : name;
-    if (strcmp(base, "git") && strncmp(base, "git-", 4)) return;
     pthread_once(&wd434_once, wd434_initialize);
     wd434_command *command = calloc(1, sizeof(*command));
     if (!command) return;
