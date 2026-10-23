@@ -3335,7 +3335,7 @@ NSString* beforeScriptCommandName(NSString* scriptName) {
     // checks whether it has wasm signature, if so insert "wasm" before script name.
     BOOL isDir = false;
     // NSFileManager *fileManager = [[NSFileManager alloc] init];
-    NSString *path = [NSString stringWithUTF8String:getenv("PATH") ?: ""];
+    NSString *path = [NSString stringWithUTF8String:libc_getenv("PATH") ?: ""];
     NSArray *directoriesInPath = [path componentsSeparatedByString:@":"];
     for (NSString* path in directoriesInPath) {
         // If we don't have access to the path component, there's no point in continuing:
