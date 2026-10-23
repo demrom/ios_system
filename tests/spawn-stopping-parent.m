@@ -6,11 +6,21 @@
 #include <unistd.h>
 static int helperReady[2];
 static atomic_int launchError;
-int stopping_leaf(int argc, char **argv) { return 0; }
+static atomic_int leafCalls;
+static bool legacySystem;
+int stopping_leaf(int argc, char **argv) {
+    atomic_fetch_add(&leafCalls, 1);
+    if (legacySystem) { char byte; read(helperReady[0], &byte, 1); }
+    return 0;
+}
 static void *late_helper(void *unused) {
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
     if (write(helperReady[1], "R", 1) != 1) return NULL;
     while (!ios_command_cancelled()) usleep(1000);
+    if (legacySystem) {
+        ios_system("stopping-leaf");
+        return NULL;
+    }
     char *arguments[] = {"stopping-leaf", NULL};
     pid_t child;
     int error = ios_spawn(&child, arguments[0], NULL, arguments, NULL);
@@ -35,15 +45,17 @@ int stopping_driver(int argc, char **argv) {
     if (ios_spawn(&child, arguments[0], NULL, arguments, NULL)) return 2;
     int status;
     if (ios_full_waitpid(child, &status, 0) != child) return 3;
-    bool passed = WIFEXITED(status) && WEXITSTATUS(status) == 17 && atomic_load(&launchError) == ECANCELED;
-    dprintf(2, "STOPPING_PARENT status=%d launch_error=%d %s\n", status, atomic_load(&launchError), passed ? "PASS" : "FAIL");
+    bool passed = WIFEXITED(status) && WEXITSTATUS(status) == 17 &&
+        (legacySystem ? atomic_load(&leafCalls) == 0 : atomic_load(&launchError) == ECANCELED);
+    dprintf(2, "STOPPING_PARENT system=%d status=%d launch_error=%d leaf_calls=%d %s\n", legacySystem, status, atomic_load(&launchError), atomic_load(&leafCalls), passed ? "PASS" : "FAIL");
     return passed ? 0 : 1;
 }
 static void timedOut(int number) { _Exit(124); }
-int main(void) {
+int main(int argc, char **argv) {
     @autoreleasepool {
         if (pipe(helperReady)) return 2;
         atomic_store(&launchError, -1);
+        legacySystem = argc > 1 && !strcmp(argv[1], "system");
         signal(SIGALRM, timedOut); alarm(10);
         initializeEnvironment(); ios_switchSession("stopping-parent"); ios_setStreams(stdin, stdout, stderr);
         replaceCommand(@"stopping-leaf", @"stopping_leaf", false);

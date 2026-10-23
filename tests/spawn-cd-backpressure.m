@@ -7,7 +7,10 @@
 
 static int ready[2], output[2];
 static FILE *blockedError;
-void storeDirectoryUsed(NSString *path) { write(ready[1], "R", 1); }
+static int write_diagnostic(void *context, const char *buffer, int count) {
+    if (write(ready[1], "R", 1) != 1) return -1;
+    return (int)write(*(int *)context, buffer, (size_t)count);
+}
 int cd_probe_leaf(int argc, char **argv) { return 23; }
 int cd_probe_driver(int argc, char **argv) {
     char *arguments[] = {"cd-probe-leaf", NULL};
@@ -36,7 +39,7 @@ int main(void) {
         while (write(output[1], buffer, sizeof(buffer)) > 0) {}
         if (errno != EAGAIN) return 3;
         fcntl(output[1], F_SETFL, 0);
-        blockedError = fdopen(output[1], "w");
+        blockedError = funopen(&output[1], NULL, write_diagnostic, NULL, NULL);
         setvbuf(blockedError, NULL, _IONBF, 0);
         initializeEnvironment(); ios_switchSession("cd-blocked"); ios_switchSession("cd-other");
         ios_setStreams(stdin, stdout, stderr);

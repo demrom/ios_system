@@ -914,7 +914,7 @@ static int createOwnedCommand(volatile pthread_t *thread, functionParameters *pa
         pthread_mutex_lock(&nativeDirectoryMutex);
         parameters->nativeParent = currentCommand;
         parameters->nativeTracked = true;
-        parameters->nativeCancelled = currentCommand->nativeCancelled;
+        parameters->nativeCancelled = currentCommand->nativeCancelled || currentCommand->nativeStopping;
         parameters->savedDirectory = -1;
         parameters->nativeNext = nativeCommands;
         nativeCommands = parameters;
