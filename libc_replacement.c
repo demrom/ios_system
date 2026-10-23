@@ -199,7 +199,7 @@ static void unlockThreadCompletion(void *mutex) {
     pthread_mutex_unlock(mutex);
 }
 
-static void notify_thread_completion(void) {
+void ios_notifyThreadCompletion(void) {
     pthread_mutex_lock(&thread_completion_mutex);
     pthread_cond_broadcast(&thread_completed);
     pthread_mutex_unlock(&thread_completion_mutex);
@@ -406,7 +406,7 @@ inline void ios_storeThreadId(pthread_t thread) {
     if (thread_ids[pid] == -1) {
         if (thread) dispatched_pid = pid;
         thread_ids[pid] = thread;
-        if (!thread) notify_thread_completion();
+        if (!thread) ios_notifyThreadCompletion();
     }
     if (legacy_registration_pid == pid) {
         legacy_registration_pid = 0;
@@ -687,7 +687,7 @@ void ios_releaseThread(pthread_t thread) {
             chdir_nolock(previousDirectory[p]);
             if (native_pid < 0) current_pid = previousPid[p];
             thread_ids[p] = NULL;
-            notify_thread_completion();
+            ios_notifyThreadCompletion();
             return;
         }
     }
@@ -701,7 +701,7 @@ void ios_releaseBackgroundThread(pthread_t thread) {
             // fprintf(stderr, "Found Id %d\n", p);
             if (native_pid < 0) current_pid = previousPid[p];
             thread_ids[p] = NULL;
-            notify_thread_completion();
+            ios_notifyThreadCompletion();
             return;
         }
     }
@@ -717,7 +717,7 @@ void ios_releaseThreadId(pid_t pid) {
         chdir_nolock(previousDirectory[pid]);
         if (native_pid < 0) current_pid = previousPid[pid];
         thread_ids[pid] = 0;
-        notify_thread_completion();
+        ios_notifyThreadCompletion();
         // fprintf(stderr, "Unlocking for pid %d in ios_releaseThreadId\n", pid);
     } else {
         // fprintf(stderr, "ios_releaseThreadId: pid %d was already terminated.\n", pid);
@@ -741,13 +741,13 @@ __attribute__ ((optnone)) static void wait_for_pid(pid_t pid) {
     
     executeWebAssemblyCommandsInOrder();
     
-    pthread_t threadToWaitFor;
     // Old system: no explicit pid, just store last thread Id.
     if ((pid == -1) || (pid == 0)) {
-        threadToWaitFor = ios_getLastThreadId();
-        while (threadToWaitFor != 0) {
-            threadToWaitFor = ios_getLastThreadId();
-        }
+        pthread_mutex_lock(&thread_completion_mutex);
+        pthread_cleanup_push(unlockThreadCompletion, &thread_completion_mutex);
+        while (ios_getLastThreadId() != 0)
+            pthread_cond_wait(&thread_completed, &thread_completion_mutex);
+        pthread_cleanup_pop(1);
         return;
     }
     // New system: thread Id is store with pid:

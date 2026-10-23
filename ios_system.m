@@ -22,6 +22,7 @@
 // the reverse (if type == "r").
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <libgen.h> // for basename()
@@ -76,7 +77,7 @@ typedef struct _sessionParameters {
     char previousDirectory[MAXPATHLEN];
     char localMiniRoot[MAXPATHLEN];
     pthread_t current_command_root_thread; // thread ID of first command
-    pthread_t lastThreadId; // thread ID of last command.
+    _Atomic(pthread_t) lastThreadId; // thread ID of last command.
     _Atomic(pthread_t) mainThreadId; // thread ID of parent command, if any (e.g. vim, which starts "sh -c cd dir && flake8 file")
     FILE* stdin;
     FILE* stdout;
@@ -224,6 +225,7 @@ extern void ios_storePidStatus(pid_t pid, int status);
 extern pid_t ios_nativePid(void);
 extern pid_t ios_forkNative(void);
 extern pid_t ios_dispatchedPid(void);
+extern void ios_notifyThreadCompletion(void);
 extern void ios_bindNativePid(pid_t pid);
 extern void storeEnvironment(char *envp[]);
 static bool usesSessionStatus(void);
@@ -403,6 +405,7 @@ typedef struct _functionParameters {
     int webAssemblyOrder;
     bool storeRootThread;
     bool storeMainThread;
+    bool storeLastThread;
     sessionParameters* session;
     struct sigaction savedSignalActions[NSIG];
     bool savedSignalActionsValid[NSIG];
@@ -1077,7 +1080,7 @@ static void cleanup_function(void* parameters) {
     // if (strcmp(currentSession->commandName, commandName) == 0) {
     //     currentSession->commandName[0] = 0;
     // }
-    bool isLastThread = !p->nativeTracked && p->commandStarted && (currentSession->lastThreadId == current_thread);
+    bool isLastThread = p->storeLastThread || (!p->nativeTracked && p->commandStarted && (currentSession->lastThreadId == current_thread));
     for (int i = 0; i < p->argc; i++) free(p->argv_ref[i]);
     if (p->argv_ref != p->argv) free(p->argv_ref);
     free(p->argv);
@@ -1151,11 +1154,14 @@ static void cleanup_function(void* parameters) {
     // Keep parameters alive while the cancellation list still references them.
     if (isLastThread) {
         NSLog(@"Terminating lastthread of currentSession %x lastThreadId %x pid: %d\n", current_thread, currentSession->lastThreadId, ios_currentPid());
-        currentSession->lastThreadId = 0;
     } else if (!p->nativeTracked) {
         NSLog(@"Current thread %x lastthread %x pid: %d\n", pthread_self(), currentSession->lastThreadId, ios_currentPid());
     }
     leaveNativeCommand(p);
+    if (isLastThread) {
+        currentSession->lastThreadId = 0;
+        ios_notifyThreadCompletion();
+    }
     if (p->commandStarted && p->nativeTracked) {
         ios_releaseBackgroundThread(current_thread);
     } else if (p->commandStarted && backgroundCommand) {
@@ -1202,6 +1208,7 @@ void crash_handler(int sig) {
 static void* run_function(void* parameters) {
     functionParameters *p = (functionParameters *) parameters;
     currentCommand = p;
+    if (p->storeLastThread) p->session->lastThreadId = pthread_self();
     ios_bindNativePid(p->nativePid);
     currentWebAssemblyCommandOrder = p->webAssemblyOrder;
     p->commandStarted = true;
@@ -4037,6 +4044,7 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
                 // Wait for this process to finish:
 					if (joinMainThread && (_tid != NULL)) {
 						pthread_join(_tid, NULL);
+                        ios_waitpid(0);
 						currentSession->lastThreadId = 0;
 						currentSession->current_command_root_thread = 0;
 					}
@@ -4049,6 +4057,7 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
                     // Wait for this process to finish:
                     if (joinMainThread) {
                         pthread_join(_tid, NULL);
+                        ios_waitpid(0);
                         currentSession->lastThreadId = 0;
                         currentSession->current_command_root_thread = 0;
                     } else {
@@ -4061,13 +4070,15 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
             NSLog(@"Starting command %s, global_errno= %d\n", argv[0], currentSession->global_errno);
             // Don't send signal if not in main thread. Also, don't join threads.
             volatile pthread_t _tid_local = NULL;
+            pthread_t empty = NULL;
+            if (!nativeDescendant)
+                params->storeLastThread = atomic_compare_exchange_strong(&currentSession->lastThreadId, &empty, pthread_self());
             int error = createOwnedCommand(&_tid_local, params);
             if (launchError) *launchError = error;
             if (error == 0) {
                 // The last command on the command line (with multiple pipes) will be created first
                 // fprintf(stderr, "Started thread = %x\n", _tid_local);
                 // PID waits observe cleanup independently of pthread joinability.
-                if (!nativeDescendant && currentSession->lastThreadId == 0) currentSession->lastThreadId = _tid_local;
                 pthread_detach(_tid_local);
             }
         }
