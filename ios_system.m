@@ -387,6 +387,7 @@ typedef struct _functionParameters {
     unsigned cancelStreams;
     int nativeDescriptors[3];
     bool nativeLaunch, nativeTracked, nativeCancelled;
+    bool normalReturn;
     pthread_t nativeThread;
     int savedDirectory;
     struct _functionParameters *nativeParent, *nativeNext;
@@ -638,7 +639,30 @@ static void waitNativeChildren(functionParameters *parameters) {
     bool hasChildren = false;
     for (functionParameters *command = nativeCommands; command; command = command->nativeNext)
         if (command != parameters && commandContains(parameters, command)) hasChildren = true;
-    if (hasChildren || parameters->helpers) shutdownNativeStreams(parameters);
+    if (hasChildren || parameters->helpers) {
+        if (parameters->normalReturn && parameters->nativeStreams) {
+            FILE *outputs[] = {parameters->stdout, parameters->stderr};
+            unsigned masks[] = {IOS_SPAWN_CANCEL_OUTPUT, IOS_SPAWN_CANCEL_ERROR};
+            for (int i = 0; i < 2; i++) {
+                if (!(parameters->cancelStreams & masks[i]) || ftrylockfile(outputs[i])) continue;
+                int fd = fileno(outputs[i]);
+                int flags = fcntl(fd, F_GETFL);
+                bool failed = flags < 0;
+                // These channels belong to this child; never wait on an abandoned reader.
+                if (!failed && !(flags & O_NONBLOCK)) failed = fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0;
+                if (!failed) {
+                    failed = fflush(outputs[i]) != 0;
+                    if (!(flags & O_NONBLOCK) && fcntl(fd, F_SETFL, flags)) failed = true;
+                }
+                funlockfile(outputs[i]);
+                if (failed) {
+                    ios_storePidStatus(parameters->nativePid, 126);
+                    if (!parameters->nativeLaunch) parameters->session->global_errno = 126;
+                }
+            }
+        }
+        shutdownNativeStreams(parameters);
+    }
     cancelCommandHelpers(parameters);
     for (functionParameters *command = nativeCommands; command; command = command->nativeNext) {
         if (command == parameters || !commandContains(parameters, command)) continue;
@@ -1296,6 +1320,7 @@ static void* run_function(void* parameters) {
         int retval = cancelled ? 130 : p->function(p->argc, p->argv);
         pthread_mutex_lock(&nativeDirectoryMutex);
         if (p->nativeCancelled) retval = 130;
+        p->normalReturn = !cancelled && !p->nativeCancelled;
         pthread_mutex_unlock(&nativeDirectoryMutex);
         ios_storeCommandStatus(retval);
         if (currentSession != nil && !p->nativeLaunch) currentSession->global_errno = retval;
