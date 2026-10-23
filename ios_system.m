@@ -4225,7 +4225,8 @@ int ios_spawn(pid_t *pid, const char *path, const ios_spawn_options *options,
         pthread_setcancelstate(cancellation, NULL);
         return directoryError;
     }
-    pid_t parent = ios_nativePid();
+    pid_t binding = ios_nativePid();
+    pid_t parent = binding;
     if (parent < 0) parent = ios_dispatchedPid();
     ios_bindNativePid(parent);
     *pid = ios_forkNative();
@@ -4236,7 +4237,7 @@ int ios_spawn(pid_t *pid, const char *path, const ios_spawn_options *options,
         }
         for (int i = 0; i < argc; i++) free(copy[i]);
         free(copy); free(params);
-        ios_bindNativePid(parent);
+        ios_bindNativePid(binding);
         pthread_setcancelstate(cancellation, NULL);
         return EAGAIN;
     }
@@ -4246,7 +4247,7 @@ int ios_spawn(pid_t *pid, const char *path, const ios_spawn_options *options,
     if (envp) storeEnvironment((char **)envp);
     int error = 0;
     dispatchCommand(params, argc, copy, &error);
-    ios_bindNativePid(parent);
+    ios_bindNativePid(binding);
     if (error) { ios_waitpid(*pid); *pid = -1; }
     pthread_setcancelstate(cancellation, NULL);
     return error;
