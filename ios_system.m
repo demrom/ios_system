@@ -4394,7 +4394,6 @@ static int dispatchShellCommand(const char* inputCmd) {
     params->nativeTracked = false;
     params->nativeCancelled = false;
     params->nativeThread = NULL;
-    params->nativeParent = currentCommand;
     // If child_streams have been defined (in dup2 or popen), the new thread takes them.
     params->stdin = child_stdin;
     params->stdout = child_stdout;
