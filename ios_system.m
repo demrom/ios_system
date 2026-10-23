@@ -983,8 +983,8 @@ static void cleanup_function(void* parameters) {
     p->nativeStreams = false;
     for (int i = 0; i < 3; i++) p->nativeDescriptors[i] = -1;
     pthread_mutex_unlock(&nativeDirectoryMutex);
+    cleanup_counter++;
     if (closeNativeStreams) {
-        cleanup_counter++;
         fclose(p->stdin);
         fclose(p->stdout);
         fclose(p->stderr);
@@ -1003,7 +1003,6 @@ static void cleanup_function(void* parameters) {
     }
     // Some programs stop waiting as soon as stdout/stderr close (which makes sense)
     // This fclose does close the fileno, but I find it re-opened later.
-    cleanup_counter++;
     ios_waitForPidRegistration();
     if (mustCloseStderr && !callerOwnsStream(p->stderr)) {
         NSLog(@"Closing stderr (mustCloseStderr): %d \n", fileno(p->stderr));

@@ -226,6 +226,10 @@ done
 
 The directory fixtures also check that a session switch waits for a child's directory lease and an unchanged inherited directory does not undo a parent's later change. The helper fixtures check that threads created through ios_command_thread_create inherit the command context, can launch children, and finish cancellation cleanup before a returning parent releases its streams. Each executable has an alarm and exits zero on success. These fixtures qualify the native command boundary on Simulator; they do not qualify physical-device behavior or threads created directly through pthread_create.
 
+# Launch serialization during stream cleanup
+
+`spawn-cleanup-serialization.m` first launches a child with borrowed streams, then launches one with owned descriptors. The external `spawn-cleanup-close-hook.c` interposes the OS `fclose` boundary to pause that second child's stream cleanup. A concurrent launch through `ios_spawn` must wait until cleanup is released. The fixture observes the launch through a pipe; it does not read runtime counters. Build it like the other native-spawn fixtures and build the hook as a Simulator dylib with `-dynamiclib -Wl,-undefined,dynamic_lookup`. Run with `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` pointing to that dylib. Expected: exit 0 and `launch waits for stream cleanup after borrowed child: early=0 PASS`. The old runtime reports `early=1 FAIL` and exits 1. A ten-second alarm bounds a stalled run.
+
 # Auxiliary command thread lifetime
 
 `legacy-thread-lifetime.m` launches 32 legacy child commands from each of a joined and a detached root command. Every PID wait must preserve the child's exit status of 7. Run it under ThreadSanitizer to check that completed auxiliary command threads are reclaimed: the old runtime reports leaked threads after the command checks pass.
