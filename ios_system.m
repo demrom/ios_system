@@ -59,9 +59,6 @@ bool sideLoading = false;
 bool joinMainThread = true;
 bool enableLLVMInterpreter = false;
 static NSString* ios_bookmarkDictionaryName = @"bookmarkNames";
-// Include file for getrlimit/setrlimit:
-#include <sys/resource.h>
-static struct rlimit limitFilesOpen;
 extern void display_alert(NSString* title, NSString* message);
 
 
@@ -1934,8 +1931,6 @@ void initializeEnvironment(void) {
     setenv("HGRCPATH", [docsPath stringByAppendingPathComponent:@".hgrc"].UTF8String, 0);
     directoriesInPath = [fullCommandPath componentsSeparatedByString:@":"];
     setenv("PATH", fullCommandPath.UTF8String, 1); // 1 = override existing value
-    // Store the maximum number of file descriptors allowed:
-    getrlimit(RLIMIT_NOFILE, &limitFilesOpen);
     // Initialize the array with the name of TeX commands (this might be too many commands):
     TeXcommands = @[@"amstex", @"cslatex", @"csplain", @"eplain", @"etex", @"jadetex", @"latex", @"mex", @"mllatex", @"mltex", @"pdfsclatex", @"pdfcsplain", @"pdfetex", @"pdfjadetex", @"pdflatex", @"pdfmex", @"pdftex", @"pdfxmltex", @"tex", @"texsis", @"utf8mex", @"xmltex", @"texlua", @"texluac", @"dvilualatex", @"dviluatex", @"lualatex", @"luatex", @"luahbtex", @"mptopdf", @"optex",
                     @"xetex", @"xelatex", @"dvipdfmx", @"xdvipdfmx",
@@ -2530,7 +2525,13 @@ FILE* ios_popen(const char* inputCmd, const char* type) {
     const char* command = inputCmd;
     // skip past all spaces
     while ((command[0] == ' ') && strlen(command) > 0) command++;
-    if (pipe(fd) < 0) { return NULL; } // Nothing we can do if pipe fails
+    if (pipe(fd) < 0) {
+        int error = errno;
+        if (currentSession) currentSession->global_errno = error;
+        fprintf(thread_stderr ? thread_stderr : stderr, "pipe: %s\n", strerror(error));
+        errno = error;
+        return NULL;
+    }
     // F_SETNOSIGPIPE: don't cause a signal 13 if the pipe is already closed
     fcntl(fd[0], F_SETNOSIGPIPE);
     fcntl(fd[1], F_SETNOSIGPIPE);
@@ -3930,8 +3931,6 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
          params->stdin == stdin || callerOwnsStream(params->stdin));
     bool nativeLaunch = params->nativeLaunch;
     bool nativeDescendant = currentCommand && currentCommand->nativeTracked;
-    struct rlimit limitFilesOpen;
-    getrlimit(RLIMIT_NOFILE, &limitFilesOpen);
     if (argv[0][0] == '\\') {
         // Just remove the \ at the beginning
         // There can be several versions of a command (e.g. ls as precompiled and ls written in Python)
@@ -4570,35 +4569,6 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
         params->isPipeErr = (params->stderr != thread_stderr) && (params->stderr != params->stdout);
         params->storeRootThread = false;
         // params->session = currentSession;
-        // Before starting, do we have enough file descriptors available?
-        int numFileDescriptorsOpen = 0;
-        bool debugPath = false; // to understand where the file descr was allocated
-        for (int fd = 0; fd < limitFilesOpen.rlim_cur; fd++) {
-            errno = 0;
-            int flags = fcntl(fd, F_GETFD, 0);
-            if (flags == -1 && errno) {
-                continue;
-            }
-            if (debugPath) {
-                char filePath[MAXPATHLEN];
-                if (fcntl(fd, F_GETPATH, filePath) >= 0)
-                    NSLog(@"Descriptor still open = %d path= %s\n", fd, filePath);
-                else
-                    NSLog(@"Descriptor still open = %d (no path)\n", fd);
-            }
-            ++numFileDescriptorsOpen ;
-        }
-        NSLog(@"\nNum file descriptors opened = %d limit= %llu\n", numFileDescriptorsOpen, limitFilesOpen.rlim_cur);
-        // fprintf(stderr, "Num file descriptor = %d\n", numFileDescriptorsOpen);
-        // We assume 128 file descriptors will be enough for a single command.
-        if (numFileDescriptorsOpen + 128 > limitFilesOpen.rlim_cur) {
-            limitFilesOpen.rlim_cur += 1024;
-            int res = setrlimit(RLIMIT_NOFILE, &limitFilesOpen);
-            // Check the result:
-            getrlimit(RLIMIT_NOFILE, &limitFilesOpen);
-            if (res == 0) NSLog(@"[Info] Increased file descriptors limit to = %llu OPEN_MAX= %d\n", limitFilesOpen.rlim_cur, OPEN_MAX);
-            else NSLog(@"[Warning] Failed to increased file descriptors limit to = %llu\n", limitFilesOpen.rlim_cur);
-        }
         NSLog(@"Starting command: %s, currentSession->isMainThread: %d", commandName.UTF8String, currentSession->isMainThread);
         if ([commandName isEqualToString:@"wasm"])
             params->webAssemblyOrder = startedPreparingWebAssemblyCommand();

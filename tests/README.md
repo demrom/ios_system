@@ -1,3 +1,15 @@
+# Descriptor limits
+
+`descriptor-limits.m` exercises real command dispatch, pipelines and the native spawn API with a changed process descriptor limit. Build it with the native spawn fixture flags below and keep the command dictionary beside the executable. Run each mode in a separate Simulator process:
+
+```sh
+xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/native-spawn/descriptor-limits" maximum
+xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/native-spawn/descriptor-limits" pipeline
+xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/native-spawn/descriptor-limits" spawn
+```
+
+`maximum` raises the soft limit to the hard limit, as make does, and checks command completion without changing that limit. `pipeline` lowers the limit to 64 and fills the descriptor table: a pipeline must return nonzero with the real EMFILE diagnostic. `spawn` checks EMFILE from a real byte channel and native child launch, including failure after one or two successful stream duplications. Each mode restores the limit and checks the next command's exact output. All modes exit zero on success; a stalled dispatch exits 124 after ten seconds. The baseline times out in `maximum` and fails `pipeline` with status zero and an empty diagnostic; `spawn` already passes.
+
 # Session window size
 
 `window-size.m` calls the public session APIs against the real ios_system framework. It checks independent sessions, reading from a thread without session TLS, resize, closed and unknown sessions, invalid arguments and unchanged outputs on errors.
