@@ -3270,7 +3270,8 @@ __attribute__((visibility("default"))) int ashell_pane_exchange_foreground_pid(i
 __attribute__((visibility("default"))) int ashell_interrupt_foreground(void) {
     if (!currentSession) return ESRCH;
     const char *name = ios_progname();
-    if (!name || strcmp(name, "git")) return ENOTSUP;
+    const char *base = name ? strrchr(name, '/') : NULL;
+    if (!name || strcmp(base ? base + 1 : name, "git")) return ENOTSUP;
     int pid = atomic_load(&currentSession->foregroundPid);
     if (pid <= 0) return ENOTSUP;
     int error = ios_spawn_cancel(pid);
