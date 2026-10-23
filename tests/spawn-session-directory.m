@@ -24,11 +24,22 @@ int session_directory_parent(int argc, char **argv) {
     int status;
     return ios_full_waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : 4;
 }
+int session_directory_other(int argc, char **argv) {
+    FILE *file = fopen("other.txt", "w");
+    if (!file) return 2;
+    fputs("OTHER", file); fclose(file);
+    return 0;
+}
 static void *switch_session(void *unused) {
     write(switching[1], "S", 1);
     ios_switchSession("native-directory-other");
     ios_setDirectoryURL([NSURL fileURLWithPath:@(otherDirectory)]);
-    write(switched[1], "D", 1);
+    ios_setStreams(stdin, stdout, stderr);
+    pid_t second = ios_fork();
+    ios_system("session-directory-other");
+    int status;
+    if (ios_full_waitpid(second, &status, 0) == second && WIFEXITED(status) && !WEXITSTATUS(status))
+        write(switched[1], "D", 1);
     return NULL;
 }
 static void timedOut(int number) { _Exit(124); }
@@ -49,6 +60,7 @@ int main(void) {
         ios_setStreams(stdin, stdout, stderr);
         replaceCommand(@"session-directory-parent", @"session_directory_parent", false);
         replaceCommand(@"session-directory-child", @"session_directory_child", false);
+        replaceCommand(@"session-directory-other", @"session_directory_other", false);
         joinMainThread = false;
         pid_t parent = ios_fork();
         ios_system("session-directory-parent");
@@ -65,8 +77,9 @@ int main(void) {
         pthread_join(ui, NULL);
         NSString *expected = [NSString stringWithContentsOfFile:[@(childDirectory) stringByAppendingPathComponent:@"child.txt"] encoding:NSUTF8StringEncoding error:NULL];
         bool misplaced = [manager fileExistsAtPath:[@(otherDirectory) stringByAppendingPathComponent:@"child.txt"]];
-        bool passed = early == 0 && WIFEXITED(status) && !WEXITSTATUS(status) && [expected isEqualToString:@"CHILD"] && !misplaced;
-        dprintf(2, "session directory switch waits for child: early=%d childFile=%d misplaced=%d %s\n", early, [expected isEqualToString:@"CHILD"], misplaced, passed ? "PASS" : "FAIL");
+        bool otherFinished = [manager fileExistsAtPath:[@(otherDirectory) stringByAppendingPathComponent:@"other.txt"]];
+        bool passed = early == 1 && WIFEXITED(status) && !WEXITSTATUS(status) && !expected && misplaced && otherFinished;
+        dprintf(2, "session B completes while native child runs: early=%d childFile=%d sharedDirectory=%d %s\n", early, [expected isEqualToString:@"CHILD"], misplaced, passed ? "PASS" : "FAIL");
         [manager removeItemAtPath:temporary error:NULL];
         return passed ? 0 : 1;
     }

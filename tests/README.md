@@ -224,7 +224,7 @@ for name in arguments environment streams directory inherited-directory inherite
 done
 ```
 
-The directory fixtures also check that a session switch waits for a child's directory lease and an unchanged inherited directory does not undo a parent's later change. The helper fixtures check that threads created through ios_command_thread_create inherit the command context, can launch children, and finish cancellation cleanup before a returning parent releases its streams. Each executable has an alarm and exits zero on success. These fixtures qualify the native command boundary on Simulator; they do not qualify physical-device behavior or threads created directly through pthread_create.
+The directory fixtures also check that session B can switch directory and finish a command while a native child in session A is running, sharing the process directory and an unchanged inherited directory does not undo a parent's later change. The helper fixtures check that threads created through ios_command_thread_create inherit the command context, can launch children, and finish cancellation cleanup before a returning parent releases its streams. Each executable has an alarm and exits zero on success. These fixtures qualify the native command boundary on Simulator; they do not qualify physical-device behavior or threads created directly through pthread_create.
 
 # Launch serialization during stream cleanup
 

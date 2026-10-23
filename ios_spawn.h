@@ -26,11 +26,9 @@ typedef struct {
 // Launch from a running native command; path must equal argv[0].
 // NULL options borrow its streams and inherit cwd; NULL envp inherits environment.
 // Explicit stream descriptors are duplicated; the caller retains its originals.
-// Arguments are copied without shell parsing. Directory changes are process-wide:
-// until wait completes, ancestors may wait or use pipes, but must not use relative
-// filesystem paths. Other running sessions must coordinate relative filesystem work
-// too. Conflicting directory branches and directory-changing session APIs wait for
-// the current owner. A raw chdir from a child returns EBUSY while a sibling is active.
+// Arguments are copied without shell parsing. The current directory is per-process,
+// like other ios_system commands. A supplied directory is restored at child cleanup;
+// concurrent commands and session changes share it. Use absolute paths when needed.
 // Return 0 after launch or an error number; reap once with ios_full_waitpid.
 int ios_spawn(pid_t *pid, const char *path, const ios_spawn_options *options,
               char *const argv[], char *const envp[]);

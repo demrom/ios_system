@@ -386,7 +386,7 @@ typedef struct _functionParameters {
     bool nativeLaunch, nativeTracked, nativeCancelled;
     pthread_t nativeThread;
     int savedDirectory;
-    struct _functionParameters *nativeParent, *nativeNext, *previousDirectoryOwner;
+    struct _functionParameters *nativeParent, *nativeNext;
     int argc;
     char** argv;
     char** argv_ref;
@@ -424,10 +424,10 @@ struct _commandHelper {
     void *argument;
 };
 
-// A process directory belongs to one active command branch at a time.
+// Protect command ownership and short directory changes, never command lifetimes.
 static pthread_mutex_t nativeDirectoryMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t nativeDirectoryChanged = PTHREAD_COND_INITIALIZER;
-static functionParameters *nativeCommands, *nativeDirectoryOwner;
+static functionParameters *nativeCommands;
 static __thread functionParameters *currentCommand;
 static bool usesSessionStatus(void) {
     return !currentCommand || !currentCommand->nativeLaunch;
@@ -535,22 +535,10 @@ static int beginDirectoryChange(directoryChangeScope *scope) {
         return 0;
     }
     pthread_mutex_lock(&nativeDirectoryMutex);
-    while (nativeDirectoryOwner && !commandContains(nativeDirectoryOwner, currentCommand))
-        pthread_cond_wait(&nativeDirectoryChanged, &nativeDirectoryMutex);
     int error = 0;
     if (currentCommand && currentCommand->nativeTracked && currentCommand->savedDirectory < 0) {
-        // An already running sibling may still use relative paths. A raw chdir
-        // cannot wait for that sibling if both commands attempt the same change.
-        for (functionParameters *command = nativeCommands; command; command = command->nativeNext)
-            if (!commandContains(command, currentCommand)) error = EBUSY;
-        if (!error) {
-            currentCommand->savedDirectory = open(".", O_RDONLY);
-            if (currentCommand->savedDirectory < 0) error = errno;
-            else {
-                currentCommand->previousDirectoryOwner = nativeDirectoryOwner;
-                nativeDirectoryOwner = currentCommand;
-            }
-        }
+        currentCommand->savedDirectory = open(".", O_RDONLY);
+        if (currentCommand->savedDirectory < 0) error = errno;
     }
     if (error) {
         --directoryChangeDepth;
@@ -569,18 +557,9 @@ static int enterNativeCommand(functionParameters *parameters, const char *direct
     parameters->nativeParent = currentCommand;
     parameters->savedDirectory = -1;
     pthread_mutex_lock(&nativeDirectoryMutex);
-    for (;;) {
-        if (currentCommand && currentCommand->nativeCancelled) {
-            pthread_mutex_unlock(&nativeDirectoryMutex);
-            return ECANCELED;
-        }
-        bool available = !nativeDirectoryOwner || commandContains(nativeDirectoryOwner, currentCommand);
-        if (directory) {
-            for (functionParameters *command = nativeCommands; command; command = command->nativeNext)
-                if (!commandContains(command, currentCommand)) available = false;
-        }
-        if (available) break;
-        pthread_cond_wait(&nativeDirectoryChanged, &nativeDirectoryMutex);
+    if (currentCommand && currentCommand->nativeCancelled) {
+        pthread_mutex_unlock(&nativeDirectoryMutex);
+        return ECANCELED;
     }
     if (directory) parameters->savedDirectory = open(".", O_RDONLY);
     int error = directory && parameters->savedDirectory < 0 ? errno : 0;
@@ -591,8 +570,6 @@ static int enterNativeCommand(functionParameters *parameters, const char *direct
         pthread_mutex_unlock(&nativeDirectoryMutex);
         return error;
     }
-    parameters->previousDirectoryOwner = nativeDirectoryOwner;
-    if (directory) nativeDirectoryOwner = parameters;
     parameters->nativeLaunch = true;
     parameters->nativeTracked = true;
     parameters->nativeNext = nativeCommands;
@@ -689,7 +666,6 @@ static void leaveNativeCommand(functionParameters *parameters) {
             NSLog(@"Cannot restore command directory: %s", strerror(errno));
         }
         close(parameters->savedDirectory);
-        nativeDirectoryOwner = parameters->previousDirectoryOwner;
     }
     functionParameters **command = &nativeCommands;
     while (*command && *command != parameters) command = &(*command)->nativeNext;
@@ -1303,11 +1279,8 @@ static void* run_function(void* parameters) {
         pthread_mutex_unlock(&ownedStreamsMutex);
         pthread_mutex_lock(&nativeDirectoryMutex);
         if (p->nativeTracked) p->nativeThread = pthread_self();
-        pthread_cleanup_push(unlockOwnedStreams, &nativeDirectoryMutex);
-        while (nativeDirectoryOwner && !commandContains(nativeDirectoryOwner, p) && !p->nativeCancelled)
-            pthread_cond_wait(&nativeDirectoryChanged, &nativeDirectoryMutex);
         cancelled |= p->nativeCancelled;
-        pthread_cleanup_pop(1);
+        pthread_mutex_unlock(&nativeDirectoryMutex);
         int retval = cancelled ? 130 : p->function(p->argc, p->argv);
         pthread_mutex_lock(&nativeDirectoryMutex);
         if (p->nativeCancelled) retval = 130;
@@ -1662,8 +1635,6 @@ static void initializeCommandList(void)
 }
 
 int ios_setMiniRoot(NSString* mRoot) {
-    directoryChangeScope scope __attribute__((cleanup(endDirectoryChange))) = {0};
-    if (beginDirectoryChange(&scope)) return 0;
     BOOL isDir;
     // NSFileManager *fileManager = [[NSFileManager alloc] init];
 
@@ -1696,8 +1667,6 @@ int ios_setMiniRoot(NSString* mRoot) {
 
 // Called when
 int ios_setMiniRootURL(NSURL* mRoot) {
-    directoryChangeScope scope __attribute__((cleanup(endDirectoryChange))) = {0};
-    if (beginDirectoryChange(&scope)) return 0;
     // NSFileManager *fileManager = [[NSFileManager alloc] init];
     if (currentSession == NULL) {
         currentSession = malloc(sizeof(sessionParameters));
@@ -2797,8 +2766,6 @@ int ios_killpid(pid_t pid, int sig) {
 }
 
 void ios_switchSession(const void* sessionId) {
-    directoryChangeScope scope __attribute__((cleanup(endDirectoryChange))) = {0};
-    if (beginDirectoryChange(&scope)) return;
     char* sessionName = (char*) sessionId;
     // NSLog(@"Switching to session: %s\n", sessionName);
     if ((currentSession != nil) && (parentSession != nil)) {
@@ -2840,8 +2807,6 @@ void ios_switchSession(const void* sessionId) {
 }
 
 void ios_setDirectoryURL(NSURL* workingDirectoryURL) {
-    directoryChangeScope scope __attribute__((cleanup(endDirectoryChange))) = {0};
-    if (beginDirectoryChange(&scope)) return;
     // NSFileManager *fileManager = [[NSFileManager alloc] init];
     [NSFileManager.defaultManager changeCurrentDirectoryPath:[workingDirectoryURL path]];
     if (currentSession != NULL) {
