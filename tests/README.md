@@ -274,3 +274,7 @@ The native Git integration's `unforked-environment.m` runs a real Git shell alia
 # Directory diagnostics under backpressure
 
 `spawn-cd-backpressure.m` fills a real error pipe, then dispatches `cd` to a missing directory in one public session. The application's `storeDirectoryUsed` callback signals that the command has entered the directory operation. A second session must still launch and wait for a native command with exit status 23 before draining the blocked diagnostic. Compile with the native spawn fixture flags, keep the command dictionary beside the executable and run on an explicitly selected Simulator. The baseline reaches the ten-second watchdog (124); the fix prints `CD_BACKPRESSURE launch_error=0 status=5888 PASS` and exits 0.
+
+# Nested legacy commands sharing a native PID
+
+`spawn-nested-system.m` calls `ios_system` from a native command without an intervening `ios_fork`. Its nested command must finish flushing `LEAF` while the caller's separate native child remains blocked, and that child's later wait must still return status 23. Run the fixture again with `cancel`: normal parent return cancels the nested command, but the parent's status must remain 17. Compile with the native spawn fixture flags and run on an explicitly selected Simulator. Before the fix, the first mode reports `completed=0 FAIL` and the cancellation mode reports parent status 130; both fixed modes exit 0 and report parent status 17. The fixture retains the inherited command PID and environment, exercising only completion and status ownership.

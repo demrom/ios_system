@@ -453,6 +453,9 @@ static __thread functionParameters *currentCommand;
 static bool usesSessionStatus(void) {
     return !currentCommand || !currentCommand->nativeLaunch;
 }
+static bool ownsCommandPid(functionParameters *command) {
+    return !command->nativeParent || command->ownerPid != command->nativeParent->ownerPid;
+}
 extern int chdir_nolock(const char *path);
 extern int ios_fchdir_nolock(int fd);
 
@@ -556,6 +559,7 @@ static __thread unsigned directoryChangeDepth;
 
 static void endDirectoryChange(directoryChangeScope *scope) {
     if (!scope->active) return;
+    scope->active = false;
     if (--directoryChangeDepth == 0) pthread_mutex_unlock(&nativeDirectoryMutex);
     pthread_setcancelstate(scope->cancellation, NULL);
 }
@@ -708,7 +712,7 @@ static void waitNativeChildren(functionParameters *parameters) {
     }
     pthread_mutex_unlock(&nativeDirectoryMutex);
     extern void ios_reapNativeChildren(pid_t parent);
-    if (parameters->commandStarted && parameters->ownerPid > 0)
+    if (parameters->commandStarted && parameters->ownerPid > 0 && ownsCommandPid(parameters))
         ios_reapNativeChildren(parameters->ownerPid);
 }
 
@@ -960,7 +964,7 @@ static void cleanup_function(void* parameters) {
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
     pthread_mutex_lock(&nativeDirectoryMutex);
     p->nativeThread = NULL;
-    if (p->nativeCancelled) ios_storePidStatus(p->nativePid, 130);
+    if (p->nativeCancelled && ownsCommandPid(p)) ios_storePidStatus(p->nativePid, 130);
     pthread_mutex_unlock(&nativeDirectoryMutex);
     waitNativeChildren(p);
     pthread_mutex_lock(&ownedStreamsMutex);
@@ -1350,7 +1354,7 @@ static void* run_function(void* parameters) {
         if (p->nativeCancelled) retval = 130;
         p->normalReturn = !cancelled && !p->nativeCancelled;
         pthread_mutex_unlock(&nativeDirectoryMutex);
-        ios_storeCommandStatus(retval);
+        if (ownsCommandPid(p)) ios_storeCommandStatus(retval);
         if (currentSession != nil && !p->nativeLaunch) currentSession->global_errno = retval;
     }
     @catch (NSException *exception)
@@ -1796,7 +1800,6 @@ void __cd_to_dir(NSString *newDir, NSFileManager *fileManager) {
   if (beginDirectoryChange(&scope)) return;
   if (![fileManager changeCurrentDirectoryPath:newDir]) {
     endDirectoryChange(&scope);
-    scope.active = false;
     fprintf(thread_stderr, "cd: %s: permission denied\n", [newDir UTF8String]);
     return;
   }
@@ -1822,7 +1825,6 @@ void __cd_to_dir(NSString *newDir, NSFileManager *fileManager) {
     [fileManager changeCurrentDirectoryPath:[NSString stringWithCString:currentSession->currentDir encoding:NSUTF8StringEncoding]];
   }
   endDirectoryChange(&scope);
-  scope.active = false;
   fprintf(thread_stderr, "cd: %s: permission denied\n", [newDir UTF8String]);
 }
 
