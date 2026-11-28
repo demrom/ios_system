@@ -1908,6 +1908,11 @@ static void* run_function(void* parameters) {
             pid_t pid = p->nativePid;
             leaveOwnedCommand(p);
             leaveNativeCommand(p);
+            if (p->nativeStreams) {
+                if (p->stdin) fclose(p->stdin);
+                if (p->stdout) fclose(p->stdout);
+                if (p->stderr) fclose(p->stderr);
+            }
             for (int i = 0; i < p->argc; i++) free(p->argv[i]);
             free(p->argv);
             free(p->argv_ref);
@@ -5084,23 +5089,30 @@ static int copyRegisteredExecVector(char *const input[], char ***output, int *co
 
 extern pid_t ios_reserveRegisteredExecPid(char **, int, const char *);
 
-int ios_prepare_registered_worker_exec(pid_t *pid, void **ticket, const char *image,
-                                       char *const argv[], char *const envp[]) {
-    if (!pid || !ticket || !argv || !argv[0]) return EINVAL;
+static int prepareRegisteredWorkerExec(pid_t *pid, void **ticket, const char *image,
+                                       char *const argv[], char *const envp[], const int *fds, int directory) {
+    if (!pid || !ticket || !image || !*image || !argv || !argv[0]) return EINVAL;
     *pid = -1;
     *ticket = NULL;
     if (!currentCommand || !currentCommand->registeredWorkerRoot) return ESRCH;
-    int error = ios_check_registered_worker_image(image);
-    if (error) return error;
     NSString *key = @(image);
+    if (commandList == nil) initializeCommandList();
     NSArray *entry = commandList[key];
-    // This prepared lane cannot run loader constructors or interpreter leasing
-    // while the old image is live. Exact already-loaded fixed entries only.
-    if ((entry.count > 4 && [entry[4] isKindOfClass:NSArray.class]) ||
-        [key hasPrefix:@"python"] || [key hasPrefix:@"perl"] || [TeXcommands containsObject:key] ||
-        [key hasPrefix:@"dash"] || [@[@"ssh", @"curl", @"scp", @"sftp", @"rsync", @"openrsync", @"wasm"] containsObject:key]) return ENOTSUP;
+    if (entry.count < 2) return ENOENT;
+    if (registeredImageNeedsIsolation(image, true) ||
+        (entry.count > 4 && [entry[4] isKindOfClass:NSArray.class])) return ENOTSUP;
+    int error = 0;
+    if (!fds) {
+        // The old native caller may itself be using a leased interpreter.
+        error = ios_check_registered_worker_image(image);
+        if (error) return error;
+        if ([key hasPrefix:@"python"] || [key hasPrefix:@"perl"] || [TeXcommands containsObject:key] ||
+            [key hasPrefix:@"dash"] || [@[@"ssh", @"curl", @"scp", @"sftp", @"rsync", @"openrsync", @"wasm"] containsObject:key]) return ENOTSUP;
+    }
     char cwd[MAXPATHLEN];
-    if (!getcwd(cwd, sizeof(cwd))) return errno;
+    if (directory >= 0) {
+        if (fcntl(directory, F_GETPATH, cwd) == -1) return errno;
+    } else if (!getcwd(cwd, sizeof(cwd))) return errno;
     char **arguments = NULL, **env = NULL;
     int argc = 0, envc = 0;
     error = copyRegisteredExecVector(argv, &arguments, &argc, false);
@@ -5122,9 +5134,22 @@ int ios_prepare_registered_worker_exec(pid_t *pid, void **ticket, const char *im
         p->stderr = thread_stderr;
         p->session = currentSession;
         p->context = thread_context;
-        p->nativeBorrowed = true;
+        p->nativeBorrowed = fds == NULL;
         p->registeredWorkerRoot = true;
         error = enterNativeCommand(p, NULL);
+        if (!error && fds) {
+            FILE **streams[] = {&p->stdin, &p->stdout, &p->stderr};
+            for (int i = 0; i < 3; ++i) *streams[i] = NULL;
+            p->nativeStreams = true;
+            for (int i = 0; i < 3; ++i) {
+                int fd = fcntl(fds[i], F_DUPFD_CLOEXEC, 0);
+                FILE *stream = fd < 0 ? NULL : fdopen(fd, i ? "w" : "r");
+                if (!stream) { error = errno; if (fd >= 0) close(fd); break; }
+                *streams[i] = stream;
+                p->nativeDescriptors[i] = fd;
+            }
+            if (error) leaveNativeCommand(p);
+        }
     }
     if (!error) {
         *pid = ios_reserveRegisteredExecPid(env, envc, cwd);
@@ -5149,11 +5174,29 @@ int ios_prepare_registered_worker_exec(pid_t *pid, void **ticket, const char *im
     if (conditionReady) pthread_cond_destroy(&gate->ready);
     if (mutexReady) pthread_mutex_destroy(&gate->mutex);
     free(gate);
-    if (p) free(p->argv_ref);
+    if (p) {
+        if (p->nativeStreams) {
+            if (p->stdin) fclose(p->stdin);
+            if (p->stdout) fclose(p->stdout);
+            if (p->stderr) fclose(p->stderr);
+        }
+        free(p->argv_ref);
+    }
     free(p);
     freeRegisteredExecVector(arguments);
     freeRegisteredExecVector(env);
     return error;
+}
+
+int ios_prepare_registered_worker_exec(pid_t *pid, void **ticket, const char *image,
+                                       char *const argv[], char *const envp[]) {
+    return prepareRegisteredWorkerExec(pid, ticket, image, argv, envp, NULL, -1);
+}
+
+int ios_prepare_registered_worker_exec_from_wasi(pid_t *pid, void **ticket, const char *image,
+                                                 char *const argv[], char *const envp[], const int fds[3], int directory) {
+    if (!fds || directory < 0) return EINVAL;
+    return prepareRegisteredWorkerExec(pid, ticket, image, argv, envp, fds, directory);
 }
 
 void ios_decide_registered_worker_exec(void *ticket, int commit) {
