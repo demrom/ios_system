@@ -3303,6 +3303,14 @@ int sh_main(int argc, char** argv) {
 }
 
 
+static int execRegisteredWorkerImage(const char *path, char *const argv[], char *const envp[]) {
+    int (*prepare)(const char *, char *const [], char *const []) = dlsym(RTLD_DEFAULT, "herdr_worker_prepare_exec");
+    int error = prepare ? prepare(path, argv, envp) : ENOTSUP;
+    if (!error) ios_exit(0); // Only the current image ends; the pane retains the logical process.
+    errno = error;
+    return -1;
+}
+
 int ios_execv(const char *path, char* const argv[]) {
     // path and argv[0] are the same (not in theory, but in practice, since Python wrote the command)
     // start "child" with the child streams:
@@ -3313,6 +3321,7 @@ int ios_execv(const char *path, char* const argv[]) {
 }
 
 int ios_execve(const char *path, char* const argv[], char* envp[]) {
+    if (currentCommand && currentCommand->registeredWorkerRoot) return execRegisteredWorkerImage(path, argv, envp);
     // save the environment (done) and current dir (TODO)
     storeEnvironment(envp);
     int returnValue = ios_execv(path, argv);
@@ -4994,6 +5003,7 @@ int ios_check_registered_worker_image(const char *image) {
     if (commandList == nil) initializeCommandList();
     NSArray *entry = commandList[registered];
     if (entry.count < 2) return ENOENT;
+    if (registeredImageNeedsIsolation(image, true)) return ENOTSUP;
     BOOL main = [entry[0] isEqualToString:@"MAIN"];
     if (!main && ![entry[0] isEqualToString:@"SELF"]) return ENOTSUP;
     const char *symbol = [entry[1] UTF8String];
