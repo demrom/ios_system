@@ -80,6 +80,15 @@ int ios_spawn(pid_t *pid, const char *path, const ios_spawn_options *options,
 int ios_spawn_registered(pid_t *, const char *image, const ios_spawn_options *,
                          char *const argv[], char *const envp[]);
 
+// Check exact registration and symbol without loading a new image. Only MAIN
+// and SELF can be prepared this way; unloaded frameworks return ENOTSUP.
+int ios_check_registered_worker_image(const char *image);
+
+// For an isolated executor's runner, after session setup and admission. Unlike
+// ios_spawn_registered, this requires no current command and can run images
+// that themselves require a worker. No implicit second hop or shell fallback.
+int ios_spawn_registered_worker_root(pid_t *, const char *image, char *const argv[], char *const envp[]);
+
 // Create a cancellable byte channel: descriptors[0] reads, descriptors[1] writes.
 // The caller owns both descriptors. Cancel shuts down the child stream endpoints.
 int ios_spawn_pipe(int descriptors[2]);

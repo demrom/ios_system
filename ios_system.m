@@ -400,6 +400,7 @@ typedef struct _functionParameters {
     commandHelper *helpers;
     char *leasedImage;
     char *registeredImage;
+    bool registeredWorkerRoot;
     pid_t nativePid;
     pid_t ownerPid;
     bool nativeStreams, nativeBorrowed;
@@ -1973,8 +1974,8 @@ static void* run_function(void* parameters) {
         const char *rootMarker = ios_getenv("ASHELL_WORKER_ROOT_PID");
         char *rootEnd = NULL;
         long rootPid = rootMarker ? strtol(rootMarker, &rootEnd, 10) : -1;
-        bool workerRoot = rootMarker && rootEnd != rootMarker && *rootEnd == '\0' &&
-            rootPid >= 0 && p->pid >= 0 && rootPid == p->pid;
+        bool workerRoot = p->registeredWorkerRoot || (rootMarker && rootEnd != rootMarker && *rootEnd == '\0' &&
+            rootPid >= 0 && p->pid >= 0 && rootPid == p->pid);
         bool worker = !workerRoot && (workerRequired(imageName) || workerWanted(imageName));
         if (!cancelled && p->registeredImage && (host || worker)) {
             // A policy change cannot fall back to local execution or to the
@@ -4101,8 +4102,8 @@ NSString* beforeScriptCommandName(NSString* scriptName) {
 }
 
 
-static bool registeredImageNeedsIsolation(const char *image) {
-    return workerRequired(image) || workerWanted(image) || hostWanted(image);
+static bool registeredImageNeedsIsolation(const char *image, bool registeredWorkerRoot) {
+    return hostWanted(image) || (!registeredWorkerRoot && (workerRequired(image) || workerWanted(image)));
 }
 
 static int rejectRegisteredLaunch(functionParameters *params, int argc, char **argv,
@@ -4134,7 +4135,7 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv,
     if (registeredImage) {
         const char *image = registeredImage.UTF8String;
         // Check again with the chosen command's environment, before dlopen.
-        if (registeredImageNeedsIsolation(image))
+        if (registeredImageNeedsIsolation(image, params->registeredWorkerRoot))
             return rejectRegisteredLaunch(params, argc, argv, NULL, launchError, ENOTSUP);
         params->registeredImage = strdup(image);
         if (!params->registeredImage)
@@ -4887,15 +4888,19 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv,
     return nativeLaunch ? 0 : currentSession->global_errno;
 }
 
-static int spawnNativeCommand(pid_t *pid, NSString *registeredImage, const ios_spawn_options *options,
-                              char *const argv[], char *const envp[]) {
-    if (!pid || !argv || !argv[0] || !currentSession || !currentCommand) return EINVAL;
+static int spawnNativeCommand(pid_t *pid, NSString *registeredImage, bool workerRoot,
+                              const ios_spawn_options *options, char *const argv[], char *const envp[]) {
+    if (!pid || !argv || !argv[0] || !currentSession || (workerRoot ? currentCommand != NULL : currentCommand == NULL))
+        return EINVAL;
+    if (workerRoot && !options && (!thread_stdin || !thread_stdout || !thread_stderr)) return EINVAL;
     if (registeredImage) {
+        if (commandList == nil) initializeCommandList();
         if (commandList[registeredImage] == nil) return ENOENT;
-        if (registeredImageNeedsIsolation(registeredImage.UTF8String)) return ENOTSUP;
+        if (registeredImageNeedsIsolation(registeredImage.UTF8String, workerRoot)) return ENOTSUP;
     }
     functionParameters *params = calloc(1, sizeof(*params));
     if (!params) return ENOMEM;
+    params->registeredWorkerRoot = workerRoot;
     int argc = 0;
     while (argv[argc]) argc++;
     char **copy = calloc(argc + 1, sizeof(*copy));
@@ -4979,15 +4984,37 @@ static int spawnNativeCommand(pid_t *pid, NSString *registeredImage, const ios_s
 int ios_spawn(pid_t *pid, const char *path, const ios_spawn_options *options,
               char *const argv[], char *const envp[]) {
     if (!path || !argv || !argv[0] || strcmp(path, argv[0])) return EINVAL;
-    return spawnNativeCommand(pid, nil, options, argv, envp);
+    return spawnNativeCommand(pid, nil, false, options, argv, envp);
+}
+
+int ios_check_registered_worker_image(const char *image) {
+    if (!image || !*image) return EINVAL;
+    NSString *registered = [[NSString alloc] initWithUTF8String:image];
+    if (!registered) return EILSEQ;
+    if (commandList == nil) initializeCommandList();
+    NSArray *entry = commandList[registered];
+    if (entry.count < 2) return ENOENT;
+    BOOL main = [entry[0] isEqualToString:@"MAIN"];
+    if (!main && ![entry[0] isEqualToString:@"SELF"]) return ENOTSUP;
+    const char *symbol = [entry[1] UTF8String];
+    return (dlsym(main ? RTLD_MAIN_ONLY : RTLD_SELF, symbol) || (main && dlsym(RTLD_DEFAULT, symbol))) ? 0 : ENOENT;
+}
+
+static int spawnRegistered(pid_t *pid, const char *image, bool workerRoot, const ios_spawn_options *options,
+                           char *const argv[], char *const envp[]) {
+    if (!image || !*image) return EINVAL;
+    NSString *registeredImage = [[NSString alloc] initWithUTF8String:image];
+    if (!registeredImage) return EILSEQ;
+    return spawnNativeCommand(pid, registeredImage, workerRoot, options, argv, envp);
 }
 
 int ios_spawn_registered(pid_t *pid, const char *image, const ios_spawn_options *options,
                          char *const argv[], char *const envp[]) {
-    if (!image || !*image) return EINVAL;
-    NSString *registeredImage = [[NSString alloc] initWithUTF8String:image];
-    if (!registeredImage) return EILSEQ;
-    return spawnNativeCommand(pid, registeredImage, options, argv, envp);
+    return spawnRegistered(pid, image, false, options, argv, envp);
+}
+
+int ios_spawn_registered_worker_root(pid_t *pid, const char *image, char *const argv[], char *const envp[]) {
+    return spawnRegistered(pid, image, true, NULL, argv, envp);
 }
 
 static int dispatchShellCommand(const char *inputCmd);
