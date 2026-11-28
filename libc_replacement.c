@@ -362,6 +362,29 @@ void ios_storeWorkerThread(pid_t pid, pthread_t thread) {
     if (!thread) ios_notifyThreadCompletion();
 }
 
+void resetEnvironment(pid_t pid);
+
+// The replacement is a private sibling, not a child of the retiring image.
+// Adopt the successfully allocated environment without an unchecked second copy.
+pid_t ios_reserveRegisteredExecPid(char **envp, int count, const char *cwd) {
+    pthread_mutex_lock(&pid_mtx);
+    pid_t pid = findAvailablePid();
+    if (pid > 0) {
+        resetEnvironment(pid);
+        native_reservations[pid] = true;
+        atomic_store(&workerPidStates[pid], WorkerPidNone);
+        ios_storePidStatus(pid, 130);
+        ios_resetPidWorkerState(pid);
+        environment[pid] = envp;
+        numVariablesSet[pid] = count;
+        strlcpy(previousDirectory[pid], cwd, sizeof(previousDirectory[pid]));
+        previousPid[pid] = 0;
+        atomic_store(&thread_ids[pid], (pthread_t)-1);
+    }
+    pthread_mutex_unlock(&pid_mtx);
+    return pid;
+}
+
 static inline pid_t ios_nextAvailablePid(bool native) {
     while (cleanup_counter > 0) { } // Don't start a command while another is ending.
     int cancellation = -1;
@@ -616,7 +639,6 @@ int ios_unsetenv(const char* variableName) {
 // store environment variables (called from execve)
 // Copy the entire environment:
 extern char** environ;
-void resetEnvironment(pid_t pid);
 static void storeEnvironmentForPid(char *const envp[], pid_t pid) {
     if (environment[pid] != NULL) {
         // We already allocated one environment. Let's clean it:

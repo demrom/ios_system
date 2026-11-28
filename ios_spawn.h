@@ -88,6 +88,12 @@ int ios_check_registered_worker_image(const char *image);
 // ios_spawn_registered, this requires no current command and can run images
 // that themselves require a worker. No implicit second hop or shell fallback.
 int ios_spawn_registered_worker_root(pid_t *, const char *image, char *const argv[], char *const envp[]);
+// From a running registered worker root, prepare an already-loaded image,
+// its private PID and parked thread without relinquishing the old image.
+// The runner must decide exactly once, then wait for the returned private PID.
+int ios_prepare_registered_worker_exec(pid_t *, void **ticket, const char *image,
+                                       char *const argv[], char *const envp[]);
+void ios_decide_registered_worker_exec(void *ticket, int commit);
 
 // Create a cancellable byte channel: descriptors[0] reads, descriptors[1] writes.
 // The caller owns both descriptors. Cancel shuts down the child stream endpoints.

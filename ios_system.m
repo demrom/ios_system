@@ -396,8 +396,15 @@ const char* ios_expandtilde(const char *login) {
 }
 
 typedef struct _commandHelper commandHelper;
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t ready;
+    int decision;
+} registered_exec_gate;
+
 typedef struct _functionParameters {
     commandHelper *helpers;
+    registered_exec_gate *execGate;
     char *leasedImage;
     char *registeredImage;
     bool registeredWorkerRoot;
@@ -603,7 +610,7 @@ static int beginDirectoryChange(directoryChangeScope *scope) {
 static int changeDirectoryUnleased(const char *path);
 
 static int enterNativeCommand(functionParameters *parameters, const char *directory) {
-    parameters->nativeParent = currentCommand;
+    parameters->nativeParent = parameters->execGate ? NULL : currentCommand;
     parameters->savedDirectory = -1;
     pthread_mutex_lock(&nativeDirectoryMutex);
     if (currentCommand && (currentCommand->nativeCancelled || currentCommand->nativeStopping)) {
@@ -1058,7 +1065,8 @@ static void failCommandLaunch(functionParameters *parameters, int error) {
     sessionParameters *session = parameters->session;
     int cancellation;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
-    fprintf(parameters->stderr, "Cannot start native command: %s\n", strerror(error));
+    if (!parameters->execGate) fprintf(parameters->stderr, "Cannot start native command: %s\n", strerror(error));
+    if (parameters->argv_ref) free(parameters->argv_ref);
     parameters->argv_ref = parameters->argv;
     cleanup_function(parameters);
     if (!nativeLaunch) session->global_errno = 126;
@@ -1077,7 +1085,7 @@ static int createOwnedCommand(volatile pthread_t *thread, functionParameters *pa
         pthread_mutex_unlock(&nativeDirectoryMutex);
     }
     prepareOwnedCommand(parameters);
-    wd434_begin(parameters, commandImageName(parameters), parameters->stdout, parameters->stderr);
+    if (!parameters->execGate) wd434_begin(parameters, commandImageName(parameters), parameters->stdout, parameters->stderr);
     int error = pthread_create((pthread_t *)thread, NULL, run_function, parameters);
     if (error) failCommandLaunch(parameters, error);
     return error;
@@ -1877,8 +1885,43 @@ int ios_posix_spawn(pid_t *pid, const char *path,
     return 0;
 }
 
+extern void resetEnvironment(pid_t);
+
+static void destroyRegisteredExecGate(registered_exec_gate *gate) {
+    pthread_cond_destroy(&gate->ready);
+    pthread_mutex_destroy(&gate->mutex);
+    free(gate);
+}
+
 static void* run_function(void* parameters) {
     functionParameters *p = (functionParameters *) parameters;
+    if (p->execGate) {
+        registered_exec_gate *gate = p->execGate;
+        int cancellation;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
+        pthread_mutex_lock(&gate->mutex);
+        while (!gate->decision) pthread_cond_wait(&gate->ready, &gate->mutex);
+        int decision = gate->decision;
+        pthread_mutex_unlock(&gate->mutex);
+        destroyRegisteredExecGate(gate);
+        if (decision < 0) {
+            pid_t pid = p->nativePid;
+            leaveOwnedCommand(p);
+            leaveNativeCommand(p);
+            for (int i = 0; i < p->argc; i++) free(p->argv[i]);
+            free(p->argv);
+            free(p->argv_ref);
+            free(p->registeredImage);
+            free(p);
+            resetEnvironment(pid);
+            ios_bindNativePid(pid);
+            ios_storeThreadId(0);
+            return NULL;
+        }
+        p->execGate = NULL;
+        wd434_begin(p, commandImageName(p), p->stdout, p->stderr);
+        pthread_setcancelstate(cancellation, NULL);
+    }
     const char *imageName = commandImageName(p);
     currentCommand = p;
     if (p->storeLastThread) p->session->lastThreadId = pthread_self();
@@ -1922,7 +1965,7 @@ static void* run_function(void* parameters) {
     signal(SIGPIPE, crash_handler);
 
     // Because some commands change argv, keep a local copy for release.
-    p->argv_ref = (char **)malloc(sizeof(char*) * (p->argc + 1));
+    if (!p->argv_ref) p->argv_ref = (char **)malloc(sizeof(char*) * (p->argc + 1));
     for (int i = 0; i < p->argc; i++) p->argv_ref[i] = p->argv[i];
     pthread_mutex_lock(&commandSignalMutex);
     functionParameters *signalOwner = runningSignalCommands;
@@ -3305,8 +3348,11 @@ int sh_main(int argc, char** argv) {
 
 static int execRegisteredWorkerImage(const char *path, char *const argv[], char *const envp[]) {
     int (*prepare)(const char *, char *const [], char *const []) = dlsym(RTLD_DEFAULT, "herdr_worker_prepare_exec");
+    int cancellation;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
     int error = prepare ? prepare(path, argv, envp) : ENOTSUP;
     if (!error) ios_exit(0); // Only the current image ends; the pane retains the logical process.
+    pthread_setcancelstate(cancellation, NULL);
     errno = error;
     return -1;
 }
@@ -4794,7 +4840,7 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv,
         params->storeRootThread = false;
         // params->session = currentSession;
         NSLog(@"Starting command: %s, currentSession->isMainThread: %d", commandName.UTF8String, currentSession->isMainThread);
-        if ([commandName isEqualToString:@"wasm"])
+        if (!params->execGate && [commandName isEqualToString:@"wasm"])
             params->webAssemblyOrder = startedPreparingWebAssemblyCommand();
         if (params->nativeLaunch) {
             volatile pthread_t child = NULL;
@@ -5008,6 +5054,114 @@ int ios_check_registered_worker_image(const char *image) {
     if (!main && ![entry[0] isEqualToString:@"SELF"]) return ENOTSUP;
     const char *symbol = [entry[1] UTF8String];
     return (dlsym(main ? RTLD_MAIN_ONLY : RTLD_SELF, symbol) || (main && dlsym(RTLD_DEFAULT, symbol))) ? 0 : ENOENT;
+}
+
+static void freeRegisteredExecVector(char **v) {
+    if (v) for (size_t i = 0; v[i]; i++) free(v[i]);
+    free(v);
+}
+
+static int copyRegisteredExecVector(char *const input[], char ***output, int *count, bool environment) {
+    size_t length = 0;
+    int n = 0;
+    for (; input && input[n]; n++) {
+        if (n == 1024) return E2BIG;
+        const char *value = input[n];
+        size_t bytes = strnlen(value, 256 * 1024);
+        if (bytes == 256 * 1024 || (length += bytes + 1) > 256 * 1024) return E2BIG;
+        if (environment && (value[0] == '=' || !strchr(value, '='))) return EINVAL;
+    }
+    char **copy = calloc((size_t)n + 1, sizeof(*copy));
+    if (!copy) return ENOMEM;
+    for (int i = 0; i < n; i++) {
+        copy[i] = strdup(input[i]);
+        if (!copy[i]) { freeRegisteredExecVector(copy); return ENOMEM; }
+    }
+    *output = copy;
+    *count = n;
+    return 0;
+}
+
+extern pid_t ios_reserveRegisteredExecPid(char **, int, const char *);
+
+int ios_prepare_registered_worker_exec(pid_t *pid, void **ticket, const char *image,
+                                       char *const argv[], char *const envp[]) {
+    if (!pid || !ticket || !argv || !argv[0]) return EINVAL;
+    *pid = -1;
+    *ticket = NULL;
+    if (!currentCommand || !currentCommand->registeredWorkerRoot) return ESRCH;
+    int error = ios_check_registered_worker_image(image);
+    if (error) return error;
+    NSString *key = @(image);
+    NSArray *entry = commandList[key];
+    // This prepared lane cannot run loader constructors or interpreter leasing
+    // while the old image is live. Exact already-loaded fixed entries only.
+    if ((entry.count > 4 && [entry[4] isKindOfClass:NSArray.class]) ||
+        [key hasPrefix:@"python"] || [key hasPrefix:@"perl"] || [TeXcommands containsObject:key] ||
+        [key hasPrefix:@"dash"] || [@[@"ssh", @"curl", @"scp", @"sftp", @"rsync", @"openrsync", @"wasm"] containsObject:key]) return ENOTSUP;
+    char cwd[MAXPATHLEN];
+    if (!getcwd(cwd, sizeof(cwd))) return errno;
+    char **arguments = NULL, **env = NULL;
+    int argc = 0, envc = 0;
+    error = copyRegisteredExecVector(argv, &arguments, &argc, false);
+    if (!error) error = copyRegisteredExecVector(envp, &env, &envc, true);
+    functionParameters *p = error ? NULL : calloc(1, sizeof(*p));
+    registered_exec_gate *gate = p ? calloc(1, sizeof(*gate)) : NULL;
+    if (!error && (!p || !gate)) error = ENOMEM;
+    if (!error) {
+        p->argv_ref = calloc((size_t)argc + 1, sizeof(*p->argv_ref));
+        if (!p->argv_ref) error = ENOMEM;
+    }
+    bool mutexReady = false, conditionReady = false;
+    if (!error) { error = pthread_mutex_init(&gate->mutex, NULL); mutexReady = !error; }
+    if (!error) { error = pthread_cond_init(&gate->ready, NULL); conditionReady = !error; }
+    if (!error) {
+        p->execGate = gate;
+        p->stdin = thread_stdin;
+        p->stdout = thread_stdout;
+        p->stderr = thread_stderr;
+        p->session = currentSession;
+        p->context = thread_context;
+        p->nativeBorrowed = true;
+        p->registeredWorkerRoot = true;
+        error = enterNativeCommand(p, NULL);
+    }
+    if (!error) {
+        *pid = ios_reserveRegisteredExecPid(env, envc, cwd);
+        if (*pid < 0) { leaveNativeCommand(p); error = EAGAIN; }
+        else {
+            env = NULL;
+            pid_t old = ios_nativePid();
+            ios_bindNativePid(*pid);
+            pthread_mutex_lock(&nativeDirectoryMutex);
+            p->nativePid = *pid;
+            pthread_mutex_unlock(&nativeDirectoryMutex);
+            dispatchCommand(p, argc, arguments, key, &error);
+            ios_bindNativePid(old);
+            p = NULL; // dispatch owns the params and argv, even on refusal.
+            arguments = NULL;
+            if (!error) { *ticket = gate; return 0; }
+            resetEnvironment(*pid);
+            ios_waitpid(*pid);
+            *pid = -1;
+        }
+    }
+    if (conditionReady) pthread_cond_destroy(&gate->ready);
+    if (mutexReady) pthread_mutex_destroy(&gate->mutex);
+    free(gate);
+    if (p) free(p->argv_ref);
+    free(p);
+    freeRegisteredExecVector(arguments);
+    freeRegisteredExecVector(env);
+    return error;
+}
+
+void ios_decide_registered_worker_exec(void *ticket, int commit) {
+    registered_exec_gate *gate = ticket;
+    pthread_mutex_lock(&gate->mutex);
+    gate->decision = commit ? 1 : -1;
+    pthread_cond_signal(&gate->ready);
+    pthread_mutex_unlock(&gate->mutex);
 }
 
 static int spawnRegistered(pid_t *pid, const char *image, bool workerRoot, const ios_spawn_options *options,
