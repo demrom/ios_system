@@ -56,6 +56,7 @@ int ios_unsetenv(const char* variableName);
 extern char** environmentVariables(pid_t pid);
 extern NSArray* environmentAsArray(void);
 extern void storeEnvironment(char* envp[]);
+// Returns -1 with EAGAIN if all slots are allocated or awaiting reap.
 extern pid_t ios_fork(void);
 extern void ios_waitpid(pid_t pid);
 extern pid_t ios_full_waitpid(pid_t pid, int *stat_loc, int options);

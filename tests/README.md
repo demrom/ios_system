@@ -253,6 +253,12 @@ The directory fixtures also check that session B can switch directory and finish
 
 `spawn-cleanup-serialization.m` first launches a child with borrowed streams, then launches one with owned descriptors. The external `spawn-cleanup-close-hook.c` interposes the OS `fclose` boundary to pause that second child's stream cleanup. A concurrent launch through `ios_spawn` must wait until cleanup is released. The fixture observes the launch through a pipe; it does not read runtime counters. Build it like the other native-spawn fixtures and build the hook as a Simulator dylib with `-dynamiclib -Wl,-undefined,dynamic_lookup`. Run with `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES` pointing to that dylib. Expected: exit 0 and `launch waits for stream cleanup after borrowed child: early=0 PASS`. The old runtime reports `early=1 FAIL` and exits 1. A ten-second alarm bounds a stalled run.
 
+# Isolated worker PID ownership and readiness
+
+Register `spawn-pid-reuse.m` and `spawn-signal.m` as commands in a worker-enabled host, and pass that host's writable HOME as the first argument. Run `spawn-pid-reuse` without a mode, then with `full-wait`, `full-wait-flags`, and `exhaust`. Expect status 0: a completed worker PID is retained across allocator wrap, all positive waits consume it exactly once, physical worker admission is not attempted at PID exhaustion, and a rejected admission returns the slot. A repeated positive wait must return ECHILD without overwriting the status argument; after native reuse the same PID must again support ordinary thread SIGINT and wait.
+
+Run `spawn-signal` separately. Expect status 0 and `worker signal and normal exit distinguished: PASS`: a live child is not ready, repeated PEEK after completion does not reap it, and requesting SIGTERM is distinct from a normal exit 143. Run the existing `worker-root-dispatch.m` fixture too: the private worker root still runs locally instead of recursively dispatching.
+
 # Auxiliary command thread lifetime
 
 `legacy-thread-lifetime.m` launches 32 legacy child commands from each of a joined and a detached root command. Every PID wait must preserve the child's exit status of 7. Run it under ThreadSanitizer to check that completed auxiliary command threads are reclaimed: the old runtime reports leaked threads after the command checks pass.
