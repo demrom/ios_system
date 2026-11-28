@@ -243,6 +243,8 @@ for name in arguments environment streams directory inherited-directory inherite
 done
 ```
 
+`spawn-typed-image.m` exercises the exact registered-image `ios_spawn_registered` API without changing legacy `ios_spawn` lookup. Compile it using the native spawn test flags above and add `typed-image-parent = [MAIN, typed_image_parent, "", no]`, `typed-image-registered = [MAIN, typed_image_fixture, "", no]`, and `typed-image-invalid = [MAIN, typed_image_symbol_does_not_exist, "", no]` to the fixture's `commandDictionary.plist`. In the fixture only, set `ssh = [MAIN, typed_image_fixture, "", no]` to exercise the existing isolation policy without loading an SSH binary. Run under a ten-second external watchdog. Expect status 0, exact `typed-image-observed` stdout, and the runtime diagnostic for the deliberately invalid entry. Absent and invalid image selection return `ENOENT` without a PID; a registered key requiring a worker rejects without using the legacy string RPC. The actually executed local image receives `ssh` as ordinary `argv[0]`, an empty argument, shell metacharacters and quotes literally, and exits 127. Old frameworks fail with status 89 and `registered image launch unavailable`. This exercises the in-process command dispatcher only; it is not a worker admission, exec replacement, or fork test.
+
 `spawn-unload-streams.m` requires a real command framework to emit its atexit marker through child stderr during image unload, before EOF and PID completion.
 
 `spawn-session-reaping.m` checks that a returning legacy root in session A does not wait for or consume a live native child in session B. It observes completion through public PID waits while B remains held on a pipe.

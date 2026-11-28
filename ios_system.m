@@ -399,6 +399,7 @@ typedef struct _commandHelper commandHelper;
 typedef struct _functionParameters {
     commandHelper *helpers;
     char *leasedImage;
+    char *registeredImage;
     pid_t nativePid;
     pid_t ownerPid;
     bool nativeStreams, nativeBorrowed;
@@ -442,6 +443,10 @@ typedef struct _functionParameters {
     char ownedCommandName[NAME_MAX];
     pid_t pid; // Private isolated-worker proxy PID, not native command ownership.
 } functionParameters;
+
+static const char *commandImageName(const functionParameters *parameters) {
+    return parameters->registeredImage ?: parameters->argv[0];
+}
 
 struct _commandHelper {
     functionParameters *command;
@@ -1071,7 +1076,7 @@ static int createOwnedCommand(volatile pthread_t *thread, functionParameters *pa
         pthread_mutex_unlock(&nativeDirectoryMutex);
     }
     prepareOwnedCommand(parameters);
-    wd434_begin(parameters, parameters->argv[0], parameters->stdout, parameters->stderr);
+    wd434_begin(parameters, commandImageName(parameters), parameters->stdout, parameters->stderr);
     int error = pthread_create((pthread_t *)thread, NULL, run_function, parameters);
     if (error) failCommandLaunch(parameters, error);
     return error;
@@ -1127,7 +1132,7 @@ static void cleanup_function(void* parameters) {
     p->ownedRunning = false;
     pthread_mutex_unlock(&ownedStreamsMutex);
     bool backgroundCommand = p->backgroundCommand;
-    char* commandName = p->argv[0];
+    const char* commandName = commandImageName(p);
     char* currentSessionCommandName = NULL;
     bool toNonInteractive = false;
     
@@ -1183,7 +1188,7 @@ static void cleanup_function(void* parameters) {
     // Can we close stdin too?
     bool mustCloseStdin = !p->borrowedInput && p->streamDescriptors[0] != p->standardDescriptors[0];
     if (strncmp(commandName, "python", 6) == 0) mustCloseStdin = false;
-    bool isSh = strcmp(p->argv[0], "sh") == 0;
+    bool isSh = strcmp(commandName, "sh") == 0;
     bool mustCloseStderr = (p->streamDescriptors[2] != p->standardDescriptors[2]) && (p->streamDescriptors[2] != p->streamDescriptors[1]) && (p->streamDescriptors[1] != p->streamDescriptors[0]);
     if (!isSh) {
         mustCloseStderr &= p->isPipeErr;
@@ -1399,6 +1404,7 @@ static void cleanup_function(void* parameters) {
     leaveOwnedCommand(p);
     if (currentCommand == p) currentCommand = NULL;
     wd434_end(parameters);
+    free(p->registeredImage);
     free(parameters); // Allocated in ios_system
 }
 
@@ -1872,6 +1878,7 @@ int ios_posix_spawn(pid_t *pid, const char *path,
 
 static void* run_function(void* parameters) {
     functionParameters *p = (functionParameters *) parameters;
+    const char *imageName = commandImageName(p);
     currentCommand = p;
     if (p->storeLastThread) p->session->lastThreadId = pthread_self();
     ios_bindNativePid(p->nativePid);
@@ -1905,7 +1912,7 @@ static void* run_function(void* parameters) {
     thread_stderr = p->stderr;
     thread_context = p->context;
     currentSession = p->session;
-    if ((strcmp(p->argv[0], "less") == 0) || (strcmp(p->argv[0], "more") == 0)) {
+    if ((strcmp(imageName, "less") == 0) || (strcmp(imageName, "more") == 0)) {
         if (currentSession != nil) currentSession->activePager = TRUE;
     }
 
@@ -1955,23 +1962,28 @@ static void* run_function(void* parameters) {
         bool cancelled = currentOwnedStreams && currentOwnedStreams->cancelled;
         p->ownedThread = pthread_self();
         p->ownedRunning = !cancelled;
-        snprintf(p->ownedCommandName, sizeof(p->ownedCommandName), "%s", p->argv[0]);
+        snprintf(p->ownedCommandName, sizeof(p->ownedCommandName), "%s", imageName);
         pthread_mutex_unlock(&ownedStreamsMutex);
         pthread_mutex_lock(&nativeDirectoryMutex);
         if (p->nativeTracked) p->nativeThread = pthread_self();
         cancelled |= p->nativeCancelled;
         pthread_mutex_unlock(&nativeDirectoryMutex);
         int retval = 130;
-        bool host = hostWanted(p->argv[0]);
+        bool host = hostWanted(imageName);
         const char *rootMarker = ios_getenv("ASHELL_WORKER_ROOT_PID");
         char *rootEnd = NULL;
         long rootPid = rootMarker ? strtol(rootMarker, &rootEnd, 10) : -1;
         bool workerRoot = rootMarker && rootEnd != rootMarker && *rootEnd == '\0' &&
             rootPid >= 0 && p->pid >= 0 && rootPid == p->pid;
-        bool worker = !workerRoot && (workerRequired(p->argv[0]) || workerWanted(p->argv[0]));
-        if (!cancelled && !((host || worker) && runInWorker(p, &retval, NULL))) {
-            if (host || (worker && workerRequired(p->argv[0]))) {
-                fprintf(p->stderr, "%s execution required for %s: %s\n", host ? "host" : "worker", p->argv[0], strerror(errno));
+        bool worker = !workerRoot && (workerRequired(imageName) || workerWanted(imageName));
+        if (!cancelled && p->registeredImage && (host || worker)) {
+            // A policy change cannot fall back to local execution or to the
+            // legacy string transport, which would reinterpret argv[0].
+            fprintf(p->stderr, "Isolated execution required for %s\n", imageName);
+            retval = 126;
+        } else if (!cancelled && !((host || worker) && runInWorker(p, &retval, NULL))) {
+            if (host || (worker && workerRequired(imageName))) {
+                fprintf(p->stderr, "%s execution required for %s: %s\n", host ? "host" : "worker", imageName, strerror(errno));
                 retval = host ? 125 : 127;
             } else retval = p->function(p->argc, p->argv);
         }
@@ -4089,7 +4101,22 @@ NSString* beforeScriptCommandName(NSString* scriptName) {
 }
 
 
-static int dispatchCommand(functionParameters *params, int argc, char **argv, int *launchError) {
+static bool registeredImageNeedsIsolation(const char *image) {
+    return workerRequired(image) || workerWanted(image) || hostWanted(image);
+}
+
+static int rejectRegisteredLaunch(functionParameters *params, int argc, char **argv,
+                                  void *handle, int *launchError, int error) {
+    params->argc = argc;
+    params->argv = argv;
+    params->dlHandle = handle ?: RTLD_DEFAULT;
+    *launchError = error;
+    failCommandLaunch(params, error);
+    return 0;
+}
+
+static int dispatchCommand(functionParameters *params, int argc, char **argv,
+                           NSString *registeredImage, int *launchError) {
     // Snapshot descriptors before command code can leave a reader holding a FILE lock.
     FILE *streams[] = {params->stdin, params->stdout, params->stderr};
     FILE *sessionStreams[] = {currentSession->stdin, currentSession->stdout, currentSession->stderr};
@@ -4104,7 +4131,17 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
          params->stdin == stdin || callerOwnsStream(params->stdin));
     bool nativeLaunch = params->nativeLaunch;
     bool nativeDescendant = currentCommand && currentCommand->nativeTracked;
-    if (argv[0][0] == '\\') {
+    if (registeredImage) {
+        const char *image = registeredImage.UTF8String;
+        // Check again with the chosen command's environment, before dlopen.
+        if (registeredImageNeedsIsolation(image))
+            return rejectRegisteredLaunch(params, argc, argv, NULL, launchError, ENOTSUP);
+        params->registeredImage = strdup(image);
+        if (!params->registeredImage)
+            return rejectRegisteredLaunch(params, argc, argv, NULL, launchError, ENOMEM);
+    }
+    // For a registered image, argv[0] is data, not a shell command word.
+    if (!registeredImage && argv[0][0] == '\\') {
         // Just remove the \ at the beginning
         // There can be several versions of a command (e.g. ls as precompiled and ls written in Python)
         // The executable file has precedence, unless the user has specified they want the original
@@ -4113,7 +4150,7 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
         // It also cancels aliases.
         size_t len_with_terminator = strlen(argv[0] + 1) + 1;
         memmove(argv[0], argv[0] + 1, len_with_terminator);
-    } else  {
+    } else if (!registeredImage) {
         NSString* commandName = [NSString stringWithCString:argv[0]  encoding:NSUTF8StringEncoding];
         // strcpy(currentSession->commandName, argv[0]);
         // store into heap:
@@ -4355,8 +4392,8 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
     // and we have inserted the name of the script at the beginning, or it is a builtin command
     int (*function)(int ac, char** av) = NULL;
     if (commandList == nil) initializeCommandList();
-    NSString* commandName = [NSString stringWithCString:argv[0] encoding:NSUTF8StringEncoding];
-    if ([commandName isEqualToString:@"sh"]) {
+    NSString* commandName = registeredImage ?: [NSString stringWithCString:argv[0] encoding:NSUTF8StringEncoding];
+    if (!registeredImage && [commandName isEqualToString:@"sh"]) {
         // if it's sh -c commands (or sh -c command1 || command2), we continue using our own sh_main
         // (for continuity: keep our known bugs, rather than break things).
         // otherwise we use dash_main:
@@ -4719,6 +4756,10 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
             }
         }
     }
+    if (function == NULL && registeredImage) {
+        // Do not publish a command-not-found child as if it ran an image.
+        return rejectRegisteredLaunch(params, argc, argv, handle, launchError, ENOENT);
+    }
     if (function == NULL) {
         function = &command_not_found;
         if (!nativeLaunch) currentSession->global_errno = ENOENT;
@@ -4846,11 +4887,13 @@ static int dispatchCommand(functionParameters *params, int argc, char **argv, in
     return nativeLaunch ? 0 : currentSession->global_errno;
 }
 
-int ios_spawn(pid_t *pid, const char *path, const ios_spawn_options *options,
-              char *const argv[], char *const envp[]) {
-    if (!pid || !path || !argv || !argv[0] || !currentSession || !currentCommand)
-        return EINVAL;
-    if (strcmp(path, argv[0])) return EINVAL;
+static int spawnNativeCommand(pid_t *pid, NSString *registeredImage, const ios_spawn_options *options,
+                              char *const argv[], char *const envp[]) {
+    if (!pid || !argv || !argv[0] || !currentSession || !currentCommand) return EINVAL;
+    if (registeredImage) {
+        if (commandList[registeredImage] == nil) return ENOENT;
+        if (registeredImageNeedsIsolation(registeredImage.UTF8String)) return ENOTSUP;
+    }
     functionParameters *params = calloc(1, sizeof(*params));
     if (!params) return ENOMEM;
     int argc = 0;
@@ -4926,11 +4969,25 @@ int ios_spawn(pid_t *pid, const char *path, const ios_spawn_options *options,
     pthread_mutex_unlock(&nativeDirectoryMutex);
     if (envp) storeEnvironment((char **)envp);
     int error = 0;
-    dispatchCommand(params, argc, copy, &error);
+    dispatchCommand(params, argc, copy, registeredImage, &error);
     ios_bindNativePid(binding);
     if (error) { ios_waitpid(*pid); *pid = -1; }
     pthread_setcancelstate(cancellation, NULL);
     return error;
+}
+
+int ios_spawn(pid_t *pid, const char *path, const ios_spawn_options *options,
+              char *const argv[], char *const envp[]) {
+    if (!path || !argv || !argv[0] || strcmp(path, argv[0])) return EINVAL;
+    return spawnNativeCommand(pid, nil, options, argv, envp);
+}
+
+int ios_spawn_registered(pid_t *pid, const char *image, const ios_spawn_options *options,
+                         char *const argv[], char *const envp[]) {
+    if (!image || !*image) return EINVAL;
+    NSString *registeredImage = [[NSString alloc] initWithUTF8String:image];
+    if (!registeredImage) return EILSEQ;
+    return spawnNativeCommand(pid, registeredImage, options, argv, envp);
 }
 
 static int dispatchShellCommand(const char *inputCmd);
@@ -5441,7 +5498,7 @@ static int dispatchShellCommand(const char* inputCmd) {
         // - is argv[0] a command that refers to a file? (either absolute path, or in $PATH)
         //   if so, does it exist, does it have +x bit set, does it have #! python or #! lua on the first line?
         //   if yes to all, call the relevant interpreter. Works for hg, for example.
-        int result = dispatchCommand(params, argc, argv, NULL);
+        int result = dispatchCommand(params, argc, argv, nil, NULL);
         free(originalCommand);
         return result;
     } else { // argc != 0

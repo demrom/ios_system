@@ -73,6 +73,13 @@ pid_t ios_wait4(pid_t, int *, int, struct rusage *, int *availability);
 int ios_spawn(pid_t *pid, const char *path, const ios_spawn_options *options,
               char *const argv[], char *const envp[]);
 
+// Same in-process launch, but select an exact registered image key independently
+// of argv[0]. No shell or PATH lookup; the argument vector is passed as data.
+// An absent image returns ENOENT; an image requiring isolated execution returns
+// ENOTSUP. Neither publishes a child PID or falls back to the shell transport.
+int ios_spawn_registered(pid_t *, const char *image, const ios_spawn_options *,
+                         char *const argv[], char *const envp[]);
+
 // Create a cancellable byte channel: descriptors[0] reads, descriptors[1] writes.
 // The caller owns both descriptors. Cancel shuts down the child stream endpoints.
 int ios_spawn_pipe(int descriptors[2]);
