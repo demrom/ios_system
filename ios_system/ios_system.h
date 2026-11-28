@@ -121,3 +121,8 @@ extern void ios_startInteractive(void);
 extern int ios_storeInteractive(void);
 extern void finishedPreparingWebAssemblyCommand(void);
 extern int webAssemblyCommandOrder(void);
+
+// Export the process API through the framework's Swift-importable umbrella.
+#if __has_include(<ios_system/ios_spawn.h>)
+#include <ios_system/ios_spawn.h>
+#endif
