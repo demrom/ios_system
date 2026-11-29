@@ -754,16 +754,25 @@ void ios_releaseThreadId(pid_t pid) {
     }
 }
 
+// Do not redefine getpid() without keeping it consistent across threads;
+// 0MQ and asyncio rely on this.
 pid_t ios_currentPid(void) {
     return native_pid >= 0 ? native_pid : current_pid;
 }
 
-// Note to self: do not redefine getpid() unless you have a way to make it consistent even when a "process" starts a new thread.
-// 0MQ and asyncio rely on this.
-pid_t fork(void) { return ios_nextAvailablePid(false); } // increases current_pid by 1.
+// The private ios_fork helpers reserve IDs for a later explicit launch. A
+// POSIX caller expects a running child; a reserved ID would make it wait for
+// a process that never existed.
+pid_t fork(void) {
+    errno = ENOSYS;
+    return -1;
+}
+pid_t vfork(void) {
+    errno = ENOSYS;
+    return -1;
+}
 pid_t ios_forkNative(void) { return ios_nextAvailablePid(true); }
-pid_t ios_fork(void) { return ios_nextAvailablePid(false); } // increases current_pid by 1.
-pid_t vfork(void) { return ios_nextAvailablePid(false); }
+pid_t ios_fork(void) { return ios_nextAvailablePid(false); }
 
 void ios_waitForThreadCompletion(pid_t pid) {
     // Recheck the detached thread's readiness under the notification mutex.
