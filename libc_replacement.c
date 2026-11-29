@@ -754,8 +754,8 @@ void ios_releaseThreadId(pid_t pid) {
     }
 }
 
-// Do not redefine getpid() without keeping it consistent across threads;
-// 0MQ and asyncio rely on this.
+// The private command slot is not a process ID. Native worker getpid()
+// obtains the process-wide logical identity from the attached broker.
 pid_t ios_currentPid(void) {
     return native_pid >= 0 ? native_pid : current_pid;
 }
@@ -819,7 +819,17 @@ pid_t waitpid(pid_t pid, int *stat_loc, int options) {
 // With Python 3.13, it doesn't work and the standard version is called instead.
 // When that happens, we explicitly call this function (a copy of the previous one).
 // Also useful in Swift calls
+extern pid_t ios_wait_registered_spawn(pid_t, int *, int, struct rusage *, int *);
+
 __attribute__ ((optnone)) pid_t ios_full_waitpid(pid_t pid, int *stat_loc, int options) {
+    if (pid <= 0 || pid >= IOS_MAX_THREADS) {
+        pid_t result = ios_wait_registered_spawn(pid, stat_loc, options & ~(WUNTRACED | WCONTINUED), NULL, NULL);
+        if (result >= 0) return result;
+        if (result != -ENOTSUP || pid >= IOS_MAX_THREADS || pid <= -IOS_MAX_THREADS) {
+            errno = result == -ENOTSUP ? ECHILD : -result;
+            return -1;
+        }
+    }
     if (pid > 0 && pid < IOS_MAX_THREADS && atomic_load(&workerPidStates[pid]) != WorkerPidNone) {
         // The worker reports termination only, not job-control state changes.
         // Keep accepting these waitpid options without claiming stop/continue support.

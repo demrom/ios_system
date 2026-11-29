@@ -803,7 +803,23 @@ static void abandonWorkerReap(void *argument) {
     pthread_mutex_unlock(&pidUsageMutex);
 }
 
+static pid_t pollRegisteredSpawn(pid_t pid, int *status, bool peek, struct rusage *usage, int *available);
+
+pid_t ios_wait_registered_spawn(pid_t pid, int *status, int options, struct rusage *usage, int *available) {
+    if (options != 0 && options != WNOHANG) return -EINVAL;
+    do {
+        pid_t result = pollRegisteredSpawn(pid, status, false, usage, available);
+        if (result || options == WNOHANG) return result;
+        usleep(20000);
+    } while (true);
+}
+
 pid_t ios_peek_worker(pid_t pid) {
+    if (pid >= IOS_PID_STATUS_SLOTS) {
+        pid_t result = pollRegisteredSpawn(pid, NULL, true, NULL, NULL);
+        if (result < 0) { errno = -result == ENOTSUP ? ECHILD : -result; return -1; }
+        return result;
+    }
     if (pid <= 0 || pid >= IOS_PID_STATUS_SLOTS) { errno = ECHILD; return -1; }
     pthread_mutex_lock(&pidUsageMutex);
     if (!pidWasSpawned[pid] || pidWorkerReaping[pid]) {
@@ -822,7 +838,11 @@ pid_t ios_wait4(pid_t pid, int *status, int options, struct rusage *usage, int *
     if (available) *available = 0;
     if (usage) memset(usage, 0, sizeof(*usage));
     if ((options != 0 && options != WNOHANG) || (usage && !available)) { errno = EINVAL; return -1; }
-    if (pid <= 0 || pid >= IOS_PID_STATUS_SLOTS) { errno = ECHILD; return -1; }
+    if (pid <= 0 || pid >= IOS_PID_STATUS_SLOTS) {
+        pid_t result = ios_wait_registered_spawn(pid, status, options, usage, available);
+        if (result < 0) { errno = -result == ENOTSUP ? ECHILD : -result; return -1; }
+        return result;
+    }
     pthread_mutex_lock(&pidUsageMutex);
     if (!pidWasSpawned[pid] || pidWorkerReaping[pid]) {
         pthread_mutex_unlock(&pidUsageMutex);
@@ -853,10 +873,15 @@ pid_t ios_wait4(pid_t pid, int *status, int options, struct rusage *usage, int *
     return pid;
 }
 
+static int nativeProcessControl(int operation, pid_t target, int value);
+
 int ios_kill_worker(pid_t pid, int sig) {
     if (sig < 0 || sig >= NSIG) return EINVAL;
-    if (pid <= 0) return ENOTSUP; // No worker process groups.
-    if (pid >= IOS_PID_STATUS_SLOTS) return ESRCH;
+    if (pid <= 0 || pid >= IOS_PID_STATUS_SLOTS) {
+        int result = nativeProcessControl(IOS_WORKER_SIGNAL, pid, sig);
+        if (result == -ENOTCONN) return pid <= 0 ? ENOTSUP : ESRCH;
+        return result < 0 ? -result : 0;
+    }
     pthread_mutex_lock(&pidUsageMutex);
     int result = 0;
     if (!pidWasSpawned[pid]) result = ESRCH;
@@ -1500,6 +1525,84 @@ static void *workerAPI(const char *suffix) {
     return dlsym(RTLD_DEFAULT, symbol);
 }
 
+static int nativeProcessControl(int operation, pid_t target, int value) {
+    int (*control)(int, pid_t, int) = workerAPI("native_process_control");
+    return control ? control(operation, target, value) : -ENOTCONN;
+}
+
+static pid_t pollRegisteredSpawn(pid_t pid, int *status, bool peek, struct rusage *usage, int *available) {
+    pid_t (*poll)(pid_t, int *, int, struct rusage *, int *) = workerAPI("poll_spawn");
+    return poll ? poll(pid, status, peek, usage, available) : -ENOTSUP;
+}
+
+// -ENOTCONN means no worker scope; only then fall back to Darwin. Within a
+// worker, guessed kernel IDs never escape the broker's logical namespace.
+static int publicProcessResult(int result) {
+    if (result >= 0) return result;
+    errno = -result;
+    return -1;
+}
+
+pid_t getpid(void) {
+    int result = nativeProcessControl(IOS_WORKER_GETPID, 0, 0);
+    if (result == -ENOTCONN) return (pid_t)NSProcessInfo.processInfo.processIdentifier;
+    return publicProcessResult(result);
+}
+pid_t getppid(void) {
+    int result = nativeProcessControl(IOS_WORKER_GETPPID, 0, 0);
+    if (result != -ENOTCONN) return publicProcessResult(result);
+    pid_t (*call)(void) = dlsym(RTLD_NEXT, "getppid");
+    return call ? call() : publicProcessResult(-ENOSYS);
+}
+pid_t getpgid(pid_t pid) {
+    int result = nativeProcessControl(IOS_WORKER_GETPGID, pid, 0);
+    if (result != -ENOTCONN) return publicProcessResult(result);
+    pid_t (*call)(pid_t) = dlsym(RTLD_NEXT, "getpgid");
+    return call ? call(pid) : publicProcessResult(-ENOSYS);
+}
+pid_t getpgrp(void) { return getpgid(0); }
+int setpgid(pid_t pid, pid_t group) {
+    int result = nativeProcessControl(IOS_WORKER_SETPGID, pid, group);
+    if (result != -ENOTCONN) return publicProcessResult(result);
+    int (*call)(pid_t, pid_t) = dlsym(RTLD_NEXT, "setpgid");
+    return call ? call(pid, group) : publicProcessResult(-ENOSYS);
+}
+pid_t getsid(pid_t pid) {
+    int result = nativeProcessControl(IOS_WORKER_GETSID, pid, 0);
+    if (result != -ENOTCONN) return publicProcessResult(result);
+    pid_t (*call)(pid_t) = dlsym(RTLD_NEXT, "getsid");
+    return call ? call(pid) : publicProcessResult(-ENOSYS);
+}
+pid_t setsid(void) {
+    int result = nativeProcessControl(IOS_WORKER_SETSID, 0, 0);
+    if (result != -ENOTCONN) return publicProcessResult(result);
+    pid_t (*call)(void) = dlsym(RTLD_NEXT, "setsid");
+    return call ? call() : publicProcessResult(-ENOSYS);
+}
+static int kernelSignal(pid_t pid, int signal) {
+    int (*call)(pid_t, int) = dlsym(RTLD_NEXT, "kill");
+    return call ? call(pid, signal) : publicProcessResult(-ENOSYS);
+}
+// Reserved for the worker service after authenticating the executing lease.
+int ios_signal_executor(int signal) {
+    return kernelSignal((pid_t)NSProcessInfo.processInfo.processIdentifier, signal);
+}
+int kill(pid_t pid, int signal) {
+    int result = nativeProcessControl(IOS_WORKER_SIGNAL, pid, signal);
+    if (result == -ENOTCONN) return kernelSignal(pid, signal);
+    if (result == -ESRCH && pid > 0 && pid < IOS_PID_STATUS_SLOTS)
+        return publicProcessResult(-ios_kill_worker(pid, signal));
+    return publicProcessResult(result);
+}
+int killpg(pid_t group, int signal) {
+    if (group < 0) return publicProcessResult(-EINVAL);
+    // Never translate group 1 to a kernel broadcast (-1).
+    int result = nativeProcessControl(IOS_WORKER_SIGNAL, -group, signal);
+    if (result != -ENOTCONN) return publicProcessResult(group == 1 ? -ESRCH : result);
+    int (*call)(pid_t, int) = dlsym(RTLD_NEXT, "killpg");
+    return call ? call(group, signal) : publicProcessResult(-ENOSYS);
+}
+
 static void *executionAPI(const char *suffix, bool host) {
     if (!host) return workerAPI(suffix);
     char symbol[96];
@@ -1747,8 +1850,7 @@ int ios_posix_spawn_file_actions_adddup2(ios_posix_spawn_file_actions_t *actions
 int ios_posix_spawn_file_actions_addclose(ios_posix_spawn_file_actions_t *actions, int fd) {
     if (fd < 0) return EBADF;
     if (fd < 3) return ENOTSUP;
-    /* Extension workers do not inherit the app's descriptor table. */
-    return 0;
+    return appendSpawnAction(actions, fd, -1);
 }
 int ios_posix_spawn_file_actions_addchdir_np(ios_posix_spawn_file_actions_t *actions, const char *cwd) {
     char *copy = strdup(cwd);
@@ -1799,23 +1901,75 @@ static void *spawnedWorkerMain(void *argument) {
     return NULL;
 }
 
+static int nativeSpawnSetup(const posix_spawnattr_t *attributes, ios_worker_spawn_setup *setup, short *flags) {
+    *flags = 0;
+    int error = attributes ? posix_spawnattr_getflags(attributes, flags) : 0;
+    if (error) return error;
+    const short groups = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSID;
+    if ((*flags & ~(groups | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)) ||
+        (*flags & groups) == groups) return EINVAL;
+    if (*flags & POSIX_SPAWN_SETSID) setup->group_mode = IOS_WORKER_SET_SESSION;
+    else if (*flags & POSIX_SPAWN_SETPGROUP) {
+        setup->group_mode = IOS_WORKER_SET_GROUP;
+        if ((error = posix_spawnattr_getpgroup(attributes, &setup->pgid))) return error;
+        if (setup->pgid < 0) return EINVAL;
+    }
+    error = *flags & POSIX_SPAWN_SETSIGMASK ? posix_spawnattr_getsigmask(attributes, &setup->signal_mask)
+        : pthread_sigmask(SIG_SETMASK, NULL, &setup->signal_mask);
+    if (!error && (*flags & POSIX_SPAWN_SETSIGDEF))
+        error = posix_spawnattr_getsigdefault(attributes, &setup->default_signals);
+    if (error) return error;
+    for (int number = 1; number < NSIG; number++) {
+        struct sigaction action;
+        if (!sigaction(number, NULL, &action) && action.sa_handler == SIG_IGN)
+            sigaddset(&setup->ignored_signals, number);
+    }
+    return 0;
+}
+
 int ios_posix_spawn(pid_t *pid, const char *path,
                     const ios_posix_spawn_file_actions_t *actions,
-                    const void *attributes, char *const argv[], char *const envp[]) {
-    if (pid == NULL || path == NULL || argv == NULL || argv[0] == NULL) return EINVAL;
-    if (attributes != NULL) return ENOTSUP;
-    int (*spawn)(const char *, const char *, unsigned, unsigned, const char *const *, workerPaneOptions *, int *, void **) = workerAPI("spawn_ex");
-    if (!spawn || !workerAPI("cancel") || !workerAPI("release") || !workerAPI("poll") ||
-        !workerAPI("close_stdin")) return ENOTSUP;
-    int descriptors[3] = { fileno(thread_stdin), fileno(thread_stdout), fileno(thread_stderr) };
+                    const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]) {
+    if (!pid || !path || !*path || !argv || !argv[0]) return EINVAL;
+    ios_worker_spawn_setup setup = {0};
+    short flags;
+    int setupError = nativeSpawnSetup(attributes, &setup, &flags);
+    if (setupError) return setupError;
+    int descriptors[3] = { fileno(thread_stdin ?: stdin), fileno(thread_stdout ?: stdout), fileno(thread_stderr ?: stderr) };
     if (actions) {
         for (size_t i = 0; i < actions->count; i++) {
             ios_spawn_action action = actions->actions[i];
+            if (action.target == -1) continue; // The worker does not inherit this slot.
+            if (action.source > 2) for (size_t j = 0; j < i; j++) {
+                ios_spawn_action previous = actions->actions[j];
+                if (previous.target == -1 && previous.source == action.source) return EBADF;
+            }
             int source = action.source < 3 ? descriptors[action.source] : action.source;
             if (fcntl(source, F_GETFD) < 0) return EBADF;
             descriptors[action.target] = source;
         }
     }
+    int (*admit)(pid_t *, const char *, const char *const *, const char *const *, int, const int *,
+                 const ios_worker_spawn_setup *) = workerAPI("posix_spawn");
+    char cwd[MAXPATHLEN];
+    const char *directory = actions && actions->cwd ? actions->cwd : getcwd(cwd, sizeof(cwd));
+    if (!directory) return errno;
+    if (admit && !strchr(path, '/')) {
+        int dir = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dir < 0) return errno;
+        int cancellation;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
+        int error = admit(pid, path, (const char *const *)argv, (const char *const *)envp, dir, descriptors, &setup);
+        close(dir);
+        pthread_setcancelstate(cancellation, NULL);
+        if (!error || flags || (error != ENOENT && error != ENOTSUP)) return error;
+    }
+    if (flags) return ENOTSUP;
+    // Unflagged shell paths and images which require another host lane keep
+    // the compatibility dispatcher. It must never discard requested setup.
+    int (*spawn)(const char *, const char *, unsigned, unsigned, const char *const *, workerPaneOptions *, int *, void **) = workerAPI("spawn_ex");
+    if (!spawn || !workerAPI("cancel") || !workerAPI("release") || !workerAPI("poll") || !workerAPI("close_stdin"))
+        return ENOTSUP;
     spawnedWorker *child = calloc(1, sizeof(*child));
     if (child == NULL) return ENOMEM;
     FILE **streams[] = { &child->command.stdin, &child->command.stdout, &child->command.stderr };
@@ -1833,8 +1987,6 @@ int ios_posix_spawn(pid_t *pid, const char *path,
     NSMutableString *line = [NSMutableString new];
     for (int i = 0; argv[i]; i++)
         [line appendFormat:@"%s'%@'", i ? " " : "", [[NSString stringWithUTF8String:argv[i]] stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
-    char cwd[MAXPATHLEN];
-    const char *directory = actions && actions->cwd ? actions->cwd : getcwd(cwd, sizeof(cwd));
     workerPaneOptions options = { sizeof(options), 0, 1, -1 };
     child->worker.fd = -1;
     int cancellationState;
@@ -2034,7 +2186,21 @@ static void* run_function(void* parameters) {
             if (host || (worker && workerRequired(imageName))) {
                 fprintf(p->stderr, "%s execution required for %s: %s\n", host ? "host" : "worker", imageName, strerror(errno));
                 retval = host ? 125 : 127;
-            } else retval = p->function(p->argc, p->argv);
+            } else {
+                int (*enter)(void) = p->registeredWorkerRoot ? workerAPI("enter_native_spawn") : NULL;
+                int error = enter ? enter() : 0;
+                if (error) {
+                    fprintf(p->stderr, "Cannot apply native spawn signals: %s\n", strerror(error));
+                    retval = 126;
+                } else if (enter) {
+                    void (*leave)(void *) = workerAPI("leave_native_spawn");
+                    if (leave) {
+                        pthread_cleanup_push(leave, NULL);
+                        retval = p->function(p->argc, p->argv);
+                        pthread_cleanup_pop(1);
+                    } else retval = p->function(p->argc, p->argv);
+                } else retval = p->function(p->argc, p->argv);
+            }
         }
         pthread_mutex_lock(&nativeDirectoryMutex);
         if (p->nativeCancelled) retval = 130;
@@ -5045,6 +5211,25 @@ int ios_spawn(pid_t *pid, const char *path, const ios_spawn_options *options,
               char *const argv[], char *const envp[]) {
     if (!path || !argv || !argv[0] || strcmp(path, argv[0])) return EINVAL;
     return spawnNativeCommand(pid, nil, false, options, argv, envp);
+}
+
+int ios_check_registered_spawn_image(const char *image) {
+    if (!image || !*image || strchr(image, '/')) return EINVAL;
+    if (commandList == nil) initializeCommandList();
+    NSArray *entry = commandList[@(image)];
+    if (entry.count < 2) return ENOENT;
+    if (registeredImageNeedsIsolation(image, true) ||
+        (entry.count > 4 && [entry[4] isKindOfClass:NSArray.class])) return ENOTSUP;
+    NSString *library = entry[0];
+    const char *symbol = [entry[1] UTF8String];
+    if ([library isEqualToString:@"MAIN"] || [library isEqualToString:@"SELF"])
+        return ios_check_registered_worker_image(image);
+    // Resolve only the signed command table's library, never a guest path.
+    void *handle = dlopen(library.UTF8String, RTLD_LAZY | RTLD_LOCAL);
+    if (!handle) return ENOENT;
+    BOOL found = dlsym(handle, symbol) != NULL;
+    dlclose(handle);
+    return found ? 0 : ENOENT;
 }
 
 int ios_check_registered_worker_image(const char *image) {

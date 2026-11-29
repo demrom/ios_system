@@ -3,6 +3,8 @@
 
 #include <sys/types.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/resource.h>
 #include <stddef.h>
 
@@ -37,7 +39,21 @@ int ios_posix_spawn_file_actions_destroy(ios_posix_spawn_file_actions_t *);
 int ios_posix_spawn_file_actions_adddup2(ios_posix_spawn_file_actions_t *, int, int);
 int ios_posix_spawn_file_actions_addclose(ios_posix_spawn_file_actions_t *, int);
 int ios_posix_spawn_file_actions_addchdir_np(ios_posix_spawn_file_actions_t *, const char *);
-int ios_posix_spawn(pid_t *, const char *, const ios_posix_spawn_file_actions_t *, const void *, char *const [], char *const []);
+/* Accepts SETPGROUP, SETSID, SETSIGMASK, and SETSIGDEF. RESETIDS, scheduler,
+ * SETEXEC and Darwin-specific launch policies are not worker attributes. */
+int ios_posix_spawn(pid_t *, const char *, const ios_posix_spawn_file_actions_t *, const posix_spawnattr_t *,
+                    char *const [], char *const []);
+
+/* Private native worker bridge ABI. These are Darwin sigsets, not WASI sets. */
+enum { IOS_WORKER_INHERIT_GROUP, IOS_WORKER_SET_GROUP, IOS_WORKER_SET_SESSION };
+typedef struct {
+    int group_mode;
+    pid_t pgid;
+    sigset_t signal_mask, default_signals, ignored_signals;
+} ios_worker_spawn_setup;
+
+enum { IOS_WORKER_GETPID, IOS_WORKER_GETPPID, IOS_WORKER_GETPGID, IOS_WORKER_SETPGID,
+       IOS_WORKER_GETSID, IOS_WORKER_SETSID, IOS_WORKER_SIGNAL };
 /* Probe an unreaped worker with signal 0, or request broker cancellation with
  * SIGHUP, SIGINT, SIGQUIT, SIGKILL or SIGTERM. Returns an errno value (0 on
  * success). Never sends a host signal. Like wait, this requires ownership of
