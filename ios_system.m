@@ -5328,8 +5328,12 @@ static int prepareRegisteredWorkerExec(pid_t *pid, void **ticket, const char *im
             p->nativeStreams = true;
             for (int i = 0; i < 3; ++i) {
                 int fd = fcntl(fds[i], F_DUPFD_CLOEXEC, 0);
-                FILE *stream = fd < 0 ? NULL : fdopen(fd, i ? "w" : "r");
-                if (!stream) { error = errno; if (fd >= 0) close(fd); break; }
+                if (fd < 0) { error = errno; break; }
+                int flags = i ? 0 : fcntl(fd, F_GETFL);
+                // Preserve write-only stdin; fdopen("r") would reject it and
+                // attempting to read the resulting stream must still fail.
+                FILE *stream = flags < 0 ? NULL : fdopen(fd, i || (flags & O_ACCMODE) == O_WRONLY ? "w" : "r");
+                if (!stream) { error = errno; close(fd); break; }
                 *streams[i] = stream;
                 p->nativeDescriptors[i] = fd;
             }
