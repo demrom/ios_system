@@ -311,6 +311,8 @@ NSString *ios_getLogicalPWD(const void* sessionId) {
 }
 
 #undef getenv
+static bool signalForegroundWindowChange(sessionParameters *session);
+
 void ios_setWindowSize(int width, int height, const void* sessionId) {
     // You can set the window size for a session that is not currently running (e.g. because "sh_session" is running).
     // So we set it without calling ios_switchSession:
@@ -327,7 +329,9 @@ void ios_setWindowSize(int width, int height, const void* sessionId) {
 
     sprintf(resizedSession->columns, "%d", MIN(width, 9999));
     sprintf(resizedSession->lines, "%d", MIN(height, 9999));
-    // Also send SIGWINCH to the main thread of resizedSession:
+    // A nested Dash command can own the terminal while these legacy slots
+    // still refer to its shell or waiter.
+    if (signalForegroundWindowChange(resizedSession)) return;
     if (resizedSession->current_command_root_thread != NULL) {
         pthread_kill(resizedSession->current_command_root_thread, SIGWINCH);
     }
@@ -906,6 +910,22 @@ int ios_kill_worker(pid_t pid, int sig) {
 static pthread_mutex_t commandSignalMutex = PTHREAD_MUTEX_INITIALIZER;
 static functionParameters *runningSignalCommands = NULL;
 static NSMutableSet<NSString *> *leasedCommandImages;
+
+static bool signalForegroundWindowChange(sessionParameters *session) {
+    pthread_mutex_lock(&commandSignalMutex);
+    int pid = atomic_load(&session->foregroundPid);
+    bool signaled = false;
+    if (pid > 0) {
+        for (functionParameters *command = runningSignalCommands; command; command = command->nextSignalCommand) {
+            if (command->session != session || command->ownerPid != pid) continue;
+            pthread_t thread = ios_getThreadId(pid);
+            if (thread && thread != (pthread_t)-1) signaled = pthread_kill(thread, SIGWINCH) == 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&commandSignalMutex);
+    return signaled;
+}
 
 static NSString *leaseCommandImage(NSArray<NSString *> *images, functionParameters *parameters, int *error) {
     NSString *selected = nil;
