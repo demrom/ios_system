@@ -5303,16 +5303,17 @@ static int copyRegisteredExecVector(char *const input[], char ***output, int *co
 extern pid_t ios_reserveRegisteredExecPid(char **, int, const char *);
 
 static int prepareRegisteredWorkerExec(pid_t *pid, void **ticket, const char *image,
-                                       char *const argv[], char *const envp[], const int *fds, int directory) {
+                                       char *const argv[], char *const envp[], const int *fds, int directory,
+                                       bool nested) {
     if (!pid || !ticket || !image || !*image || !argv || !argv[0]) return EINVAL;
     *pid = -1;
     *ticket = NULL;
-    if (!currentCommand || !currentCommand->registeredWorkerRoot) return ESRCH;
+    if (!currentCommand || currentCommand->registeredWorkerRoot == nested) return ESRCH;
     NSString *key = @(image);
     if (commandList == nil) initializeCommandList();
     NSArray *entry = commandList[key];
     if (entry.count < 2) return ENOENT;
-    if (registeredImageNeedsIsolation(image, true) ||
+    if (registeredImageNeedsIsolation(image, !nested) ||
         (entry.count > 4 && [entry[4] isKindOfClass:NSArray.class])) return ENOTSUP;
     int error = 0;
     if (!fds) {
@@ -5348,7 +5349,7 @@ static int prepareRegisteredWorkerExec(pid_t *pid, void **ticket, const char *im
         p->session = currentSession;
         p->context = thread_context;
         p->nativeBorrowed = fds == NULL;
-        p->registeredWorkerRoot = true;
+        p->registeredWorkerRoot = !nested;
         error = enterNativeCommand(p, NULL);
         if (!error && fds) {
             FILE **streams[] = {&p->stdin, &p->stdout, &p->stderr};
@@ -5407,13 +5408,32 @@ static int prepareRegisteredWorkerExec(pid_t *pid, void **ticket, const char *im
 
 int ios_prepare_registered_worker_exec(pid_t *pid, void **ticket, const char *image,
                                        char *const argv[], char *const envp[]) {
-    return prepareRegisteredWorkerExec(pid, ticket, image, argv, envp, NULL, -1);
+    return prepareRegisteredWorkerExec(pid, ticket, image, argv, envp, NULL, -1, false);
 }
 
 int ios_prepare_registered_worker_exec_from_wasi(pid_t *pid, void **ticket, const char *image,
                                                  char *const argv[], char *const envp[], const int fds[3], int directory) {
     if (!fds || directory < 0) return EINVAL;
-    return prepareRegisteredWorkerExec(pid, ticket, image, argv, envp, fds, directory);
+    return prepareRegisteredWorkerExec(pid, ticket, image, argv, envp, fds, directory, false);
+}
+
+// A legacy pane command has no registered-image owner to commit its ticket.
+// Keep the replacement in this worker and return only its final status to the
+// retired guest's command thread. The allocator PID stays private.
+__attribute__((visibility("default"))) int ios_run_nested_worker_exec_from_wasi(
+    const char *image, char *const argv[], char *const envp[], const int fds[3], int directory, int *status) {
+    if (!fds || directory < 0 || !status) return EINVAL;
+    int identity = nativeProcessControl(IOS_WORKER_GETPID, 0, 0);
+    if (identity <= 0) return identity < 0 ? -identity : ESRCH;
+    pid_t pid;
+    void *ticket;
+    int error = prepareRegisteredWorkerExec(&pid, &ticket, image, argv, envp, fds, directory, true);
+    if (error) return error;
+    ios_decide_registered_worker_exec(ticket, 1);
+    int waitStatus = 0;
+    *status = ios_full_waitpid(pid, &waitStatus, 0) == pid && WIFEXITED(waitStatus) ? WEXITSTATUS(waitStatus) : 125;
+    ios_releaseThreadId(pid);
+    return 0;
 }
 
 void ios_decide_registered_worker_exec(void *ticket, int commit) {
