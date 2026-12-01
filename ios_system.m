@@ -3589,6 +3589,24 @@ pthread_t ios_getLastThreadId(void) {
  * Return fd2 if all went well; return BADEXIT otherwise.
  */
 
+static FILE *redirectStream(int source, const char *mode) {
+    // A builtin closes its temporary redirection. If its source was an
+    // inherited stream (for example, >&2), that must not close the original.
+    bool borrowed = (thread_stdin && source == fileno(thread_stdin)) ||
+                    (thread_stdout && source == fileno(thread_stdout)) ||
+                    (thread_stderr && source == fileno(thread_stderr));
+    if (!borrowed) return fdopen(source, mode);
+    int copy = fcntl(source, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) return NULL;
+    FILE *stream = fdopen(copy, mode);
+    if (!stream) {
+        int error = errno;
+        close(copy);
+        errno = error;
+    }
+    return stream;
+}
+
 int ios_dup2(int fd1, int fd2)
 {
     NSLog(@"ios_dup2: %d %d", fd1, fd2);
@@ -3618,22 +3636,32 @@ int ios_dup2(int fd1, int fd2)
     }
     // We can have fileno(thread_stdin) == 1. Most likely fd2 == 1 means stdout in that case.
     if (fd2 == 0) {
-        child_stdin = fdopen(fd1, "rb");
+        child_stdin = redirectStream(fd1, "rb");
+        if (!child_stdin) return -1;
     } else if (fd2 == 1) {
-        child_stdout = fdopen(fd1, "wb");
+        child_stdout = redirectStream(fd1, "wb");
+        if (!child_stdout) return -1;
     } else if (fd2 == 2) {
         if ((child_stdout != NULL) && (fileno(child_stdout) == fd1)) child_stderr = child_stdout;
         if ((thread_stdout != NULL) && (fileno(thread_stdout) == fd1)) child_stderr = child_stdout;
         else if (fd1 == 1) {
             child_stderr = thread_stdout;
-        } else child_stderr = fdopen(fd1, "wb");
+        } else {
+            child_stderr = redirectStream(fd1, "wb");
+            if (!child_stderr) return -1;
+        }
     } else if (thread_stdin != NULL && fd2 == fileno(thread_stdin)) {
-        child_stdin = fdopen(fd1, "rb");
+        child_stdin = redirectStream(fd1, "rb");
+        if (!child_stdin) return -1;
     } else if (thread_stdout != NULL && fd2 == fileno(thread_stdout)) {
-        child_stdout = fdopen(fd1, "wb");
+        child_stdout = redirectStream(fd1, "wb");
+        if (!child_stdout) return -1;
     } else if (thread_stderr != NULL && fd2 == fileno(thread_stderr)) {
         if ((child_stdout != NULL) && (fileno(child_stdout) == fd1)) child_stderr = child_stdout;
-        else child_stderr = fdopen(fd1, "wb");
+        else {
+            child_stderr = redirectStream(fd1, "wb");
+            if (!child_stderr) return -1;
+        }
     }
     else if (fd1 != fd2) {
         if (fcntl(fd1, F_GETFL) < 0)
