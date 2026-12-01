@@ -28,6 +28,8 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/resource.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <limits.h>
 #include <libgen.h> // for basename()
 #include <dlfcn.h>  // for dlopen()/dlsym()/dlclose()
@@ -1578,6 +1580,88 @@ pid_t setsid(void) {
     if (result != -ENOTCONN) return publicProcessResult(result);
     pid_t (*call)(void) = dlsym(RTLD_NEXT, "setsid");
     return call ? call() : publicProcessResult(-ENOSYS);
+}
+static int nativeTerminalControl(int fd, int operation, int value, struct termios *attrs) {
+    int (*control)(int, int, int, struct termios *) = workerAPI("native_terminal_control");
+    return control ? control(fd, operation, value, attrs) : -ENOTTY;
+}
+int isatty(int fd) {
+    struct termios ignored;
+    int result = nativeTerminalControl(fd, IOS_WORKER_TTY_GETATTR, 0, &ignored);
+    if (result == 0) return 1;
+    if (result != -ENOTTY) { errno = -result; return 0; }
+    int (*call)(int) = dlsym(RTLD_NEXT, "isatty");
+    if (call) return call(fd);
+    errno = ENOSYS;
+    return 0;
+}
+int tcgetattr(int fd, struct termios *attrs) {
+    int result = nativeTerminalControl(fd, IOS_WORKER_TTY_GETATTR, 0, attrs);
+    if (result != -ENOTTY) return publicProcessResult(result);
+    int (*call)(int, struct termios *) = dlsym(RTLD_NEXT, "tcgetattr");
+    return call ? call(fd, attrs) : publicProcessResult(-ENOSYS);
+}
+int tcsetattr(int fd, int action, const struct termios *attrs) {
+    int result = nativeTerminalControl(fd, IOS_WORKER_TTY_SETATTR, action, (struct termios *)attrs);
+    if (result != -ENOTTY) return publicProcessResult(result);
+    int (*call)(int, int, const struct termios *) = dlsym(RTLD_NEXT, "tcsetattr");
+    return call ? call(fd, action, attrs) : publicProcessResult(-ENOSYS);
+}
+pid_t tcgetpgrp(int fd) {
+    int result = nativeTerminalControl(fd, IOS_WORKER_TTY_GETPGRP, 0, NULL);
+    if (result != -ENOTTY) return publicProcessResult(result);
+    pid_t (*call)(int) = dlsym(RTLD_NEXT, "tcgetpgrp");
+    return call ? call(fd) : publicProcessResult(-ENOSYS);
+}
+int tcsetpgrp(int fd, pid_t group) {
+    int result = nativeTerminalControl(fd, IOS_WORKER_TTY_SETPGRP, group, NULL);
+    if (result != -ENOTTY) return publicProcessResult(result);
+    int (*call)(int, pid_t) = dlsym(RTLD_NEXT, "tcsetpgrp");
+    return call ? call(fd, group) : publicProcessResult(-ENOSYS);
+}
+int open(const char *path, int flags, ...) {
+    // The pane owns the tty stream; return a new descriptor, never the FILE's fd.
+    if (path && strcmp(path, "/dev/tty") == 0 && !(flags & ~(O_CLOEXEC | O_NOCTTY | O_NONBLOCK)) &&
+        currentSession && currentSession->tty) {
+        int fd = fileno(currentSession->tty);
+        struct termios attrs;
+        int result = nativeTerminalControl(fd, IOS_WORKER_TTY_GETATTR, 0, &attrs);
+        if (result == 0) {
+            // Duplicated descriptors share status flags. Do not change the pane's reader.
+            if (flags & O_NONBLOCK) return publicProcessResult(-ENOTSUP);
+            return fcntl(fd, flags & O_CLOEXEC ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
+        }
+        if (result != -ENOTTY) return publicProcessResult(result);
+    }
+    int (*call)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");
+    if (!call) return publicProcessResult(-ENOSYS);
+    if (!(flags & O_CREAT)) return call(path, flags);
+    va_list args;
+    va_start(args, flags);
+    mode_t mode = (mode_t)va_arg(args, int);
+    va_end(args);
+    return call(path, flags, mode);
+}
+int ioctl(int fd, unsigned long request, ...) {
+    int (*call)(int, unsigned long, ...) = dlsym(RTLD_NEXT, "ioctl");
+    if (IOCPARM_LEN(request) == 0) return call ? call(fd, request) : publicProcessResult(-ENOSYS);
+    va_list args;
+    va_start(args, request);
+    void *data = va_arg(args, void *);
+    va_end(args);
+    if (request == TIOCGWINSZ) {
+        struct termios attrs;
+        int result = nativeTerminalControl(fd, IOS_WORKER_TTY_GETATTR, 0, &attrs);
+        if (!result) {
+            if (!data) return publicProcessResult(-EFAULT);
+            int columns, rows;
+            if (ios_getWindowSize(&columns, &rows, ios_getContext())) return publicProcessResult(-ENOTTY);
+            *(struct winsize *)data = (struct winsize){.ws_col = (unsigned short)columns, .ws_row = (unsigned short)rows};
+            return 0;
+        }
+        if (result != -ENOTTY) return publicProcessResult(result);
+    }
+    return call ? call(fd, request, data) : publicProcessResult(-ENOSYS);
 }
 static int kernelSignal(pid_t pid, int signal) {
     int (*call)(pid_t, int) = dlsym(RTLD_NEXT, "kill");

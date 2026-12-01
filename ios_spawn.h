@@ -54,6 +54,8 @@ typedef struct {
 
 enum { IOS_WORKER_GETPID, IOS_WORKER_GETPPID, IOS_WORKER_GETPGID, IOS_WORKER_SETPGID,
        IOS_WORKER_GETSID, IOS_WORKER_SETSID, IOS_WORKER_SIGNAL };
+/* Native terminal bridge. ENOTTY from the worker leaves the descriptor to Darwin. */
+enum { IOS_WORKER_TTY_GETATTR, IOS_WORKER_TTY_SETATTR, IOS_WORKER_TTY_GETPGRP, IOS_WORKER_TTY_SETPGRP };
 /* Probe an unreaped worker with signal 0, or request broker cancellation with
  * SIGHUP, SIGINT, SIGQUIT, SIGKILL or SIGTERM. Returns an errno value (0 on
  * success). Never sends a host signal. Like wait, this requires ownership of
