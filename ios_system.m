@@ -5423,8 +5423,9 @@ int ios_prepare_registered_worker_exec_from_wasi(pid_t *pid, void **ticket, cons
 __attribute__((visibility("default"))) int ios_run_nested_worker_exec_from_wasi(
     const char *image, char *const argv[], char *const envp[], const int fds[3], int directory, int *status) {
     if (!fds || directory < 0 || !status) return EINVAL;
-    int identity = nativeProcessControl(IOS_WORKER_GETPID, 0, 0);
-    if (identity <= 0) return identity < 0 ? -identity : ESRCH;
+    // Socket panes do not have a typed broker lease. Detect the extension
+    // executable, not a guest-controlled environment variable or PID.
+    if (!dlsym(RTLD_MAIN_ONLY, "herdr_worker_prepare_native_exec")) return ENOTSUP;
     pid_t pid;
     void *ticket;
     int error = prepareRegisteredWorkerExec(&pid, &ticket, image, argv, envp, fds, directory, true);
